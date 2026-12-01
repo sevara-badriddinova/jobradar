@@ -1,8 +1,8 @@
 #!/bin/bash
 # Cloud Shell side of the reliability release (docs/28, docs/29). From a full
 # (not shallow) clone of the release branch, in this order:
-#   bash deploy/vm/cloudshell-release.sh check    # VM == live-baseline; image == production source
-#   bash deploy/vm/cloudshell-release.sh build    # package, build overlay, push, test the pushed digest
+#   bash deploy/vm/cloudshell-release.sh check    # VM == live-baseline; records the live image
+#   bash deploy/vm/cloudshell-release.sh build    # Cloud Build: image == production source, overlay, push, test
 #   bash deploy/vm/cloudshell-release.sh apply    # copy to the VM, run the guarded apply (rolls back on failure)
 #   bash deploy/vm/cloudshell-release.sh verify   # services, status files, scoring, budget
 #   bash deploy/vm/cloudshell-release.sh watchdog # after verify: watchdog on the new image, resets a hung VM
@@ -41,46 +41,39 @@ VM
   base=$(sed -n 's/^image //p' <<<"$live")
   [[ "$base" == *@sha256:* ]] || { echo "STOP: live image is not a digest: $base"; exit 1; }
   echo "$base" > "$STATE/base-image"
-  ref=$(sed -n 's/^PRODUCTION_SOURCE = "\([0-9a-f]*\)".*/\1/p' "$SRC/deploy/vm/package-reliability.py")
-  gcloud auth configure-docker "$REGISTRY" --quiet >/dev/null 2>&1
-  docker pull -q "$base" >/dev/null
-  rm -rf "$STATE/base-src" "$STATE/ref-src"
-  mkdir -p "$STATE/base-src" "$STATE/ref-src"
-  cid=$(docker create "$base")
-  docker cp -q "$cid:/app/.venv/lib/python3.12/site-packages/jobradar" "$STATE/base-src/"
-  docker rm "$cid" >/dev/null
-  git -C "$SRC" archive "$ref" src/jobradar | tar -x -C "$STATE/ref-src"
-  manifest() { (cd "$1" && find jobradar \( -name '*.py' -o -name '*.mako' \) | LC_ALL=C sort | xargs sha256sum); }
-  if diff <(manifest "$STATE/base-src") <(manifest "$STATE/ref-src/src") > "$STATE/source-diff.txt"; then
-    echo "OK: production image source matches $ref"
-  else
-    echo "STOP: production image differs from $ref:"; head -20 "$STATE/source-diff.txt"; exit 1
-  fi
+  echo "OK: live image recorded; build checks its source in Cloud Build"
 }
 
 build() {
-  local base stamp rel digest ref
+  # Cloud Shell's docker pull from Artifact Registry stalls, so the image work runs in Cloud Build.
+  local base stamp rel ref src_ref results
   base=$(cat "$STATE/base-image")
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   rel=$STATE/release-$stamp
+  results=gs://$PROJECT-jobradar-builds/release-$stamp
   python3 "$SRC/deploy/vm/package-reliability.py" "$rel"
   cat "$rel/OVERLAY"
-  cd "$rel"
-  docker build -q -f reliability.Dockerfile --build-arg "BASE_IMAGE=$base" -t "$REPO:reliability-$stamp" . >/dev/null
-  docker push -q "$REPO:reliability-$stamp" >/dev/null
-  digest=$(gcloud artifacts docker images describe "$REPO:reliability-$stamp" --format='value(image_summary.digest)')
-  ref=$REPO@$digest
-  docker pull -q "$ref" >/dev/null
-  # Docker Hub can stall from Cloud Shell; Google's mirror serves the same image.
-  docker image inspect postgres:16-bookworm >/dev/null 2>&1 || {
-    docker pull -q mirror.gcr.io/library/postgres:16-bookworm >/dev/null
-    docker tag mirror.gcr.io/library/postgres:16-bookworm postgres:16-bookworm
-  }
-  echo "Testing $ref (full suite, PostgreSQL 16, 512 MiB worker / 256 MiB database)..."
-  if ! bash test-reliability.sh "$ref" > test-output.txt 2>&1; then
-    tail -40 test-output.txt; echo "STOP: candidate failed its tests; nothing was deployed"; exit 1
-  fi
-  grep -E '[0-9]+ passed' test-output.txt | tail -1
+  src_ref=$(sed -n 's/^PRODUCTION_SOURCE = "\([0-9a-f]*\)".*/\1/p' "$SRC/deploy/vm/package-reliability.py")
+  rm -rf "$STATE/ref-src"; mkdir -p "$STATE/ref-src"
+  git -C "$SRC" archive "$src_ref" src/jobradar | tar -x -C "$STATE/ref-src"
+  (cd "$STATE/ref-src/src" && find jobradar \( -name '*.py' -o -name '*.mako' \) | LC_ALL=C sort | xargs sha256sum) \
+    > "$rel/ref-manifest.txt"
+  echo "Cloud Build: source check, overlay build, full suite (PostgreSQL 16, 384 MiB worker / 256 MiB database)..."
+  gcloud builds submit "$rel" --project "$PROJECT" --config "$SRC/deploy/vm/cloudbuild-release.yaml" \
+    --substitutions "_BASE=$base,_TAG=$REPO:reliability-$stamp,_RESULTS=$results" \
+    --service-account "projects/$PROJECT/serviceAccounts/jobradar-builder@$PROJECT.iam.gserviceaccount.com" \
+    --gcs-source-staging-dir "gs://$PROJECT-jobradar-builds/source" --suppress-logs --quiet ||
+    { echo "STOP: Cloud Build failed; see its log in the Cloud console"; exit 1; }
+  gcloud storage cp -q "$results/*" "$rel/"
+  case "$(cat "$rel/build-status" 2>/dev/null)" in
+    0) ;;
+    3) head -20 "$rel/source-diff.txt"; echo "STOP: production image differs from $src_ref"; exit 1 ;;
+    2) tail -40 "$rel/test-output.txt"; echo "STOP: candidate failed its tests; nothing was deployed"; exit 1 ;;
+    *) echo "STOP: Cloud Build step failed before testing; see its log in the Cloud console"; exit 1 ;;
+  esac
+  grep -E '[0-9]+ passed' "$rel/test-output.txt" | tail -1
+  ref=$(cat "$rel/candidate")
+  [[ $(sed -n '4p' "$rel/linux-pg16-tests-passed.txt") == "$ref" ]] || { echo "STOP: evidence is not for $ref"; exit 1; }
   echo "$ref" > "$STATE/candidate"
   echo "$rel" > "$STATE/release-dir"
   echo "OK: candidate ready: $ref"

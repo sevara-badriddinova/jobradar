@@ -49,7 +49,8 @@ def package(destination, ref=PRODUCTION_SOURCE):
         shutil.copy2(ROOT / name, destination / name)
     host_files = ("compose.yaml", "compose.workers.yaml", "cloud_io.py", "compact-jobs.sh",
                   "install-workers.sh", "workers.sh", "recovery.py", "apply-reliability.sh",
-                  "reliability.Dockerfile", "reliability-test.Dockerfile", "test-reliability.sh")
+                  "reliability.Dockerfile", "reliability-test.Dockerfile", "test-reliability.sh",
+                  "cloudbuild-release.sh")
     for name in host_files:
         shutil.copy2(ROOT / "deploy/vm" / name, destination / name)
     shutil.copy2(ROOT / "src/jobradar/runtime.py", destination / "runtime_control.py")
