@@ -5,7 +5,7 @@ Run as root on a disposable PostgreSQL (never production):
     python tests/load/vm_limits.py postgresql://u:p@127.0.0.1:5432/jobradar_load_test 600
 
 It moves PostgreSQL into a 256 MiB memory cgroup and this process into a
-512 MiB one (cgroup v1, like the VM's docker mem_limit), starts a local
+384 MiB one (cgroup v1, like the VM's docker mem_limit), starts a local
 Greenhouse-shaped ATS, runs the real Worker (collect/filter/match; Telegram
 disabled, LLM faked with latency), and prints throughput, memory, OOM and
 queue metrics as JSON.
@@ -73,7 +73,7 @@ def main(url, seconds, small_boards=1500):
 
     pg = cgroup("jr_pg", 256, [int(p) for p in subprocess.run(["pgrep", "-f", "postgres"],
                 capture_output=True, text=True).stdout.split()])
-    me = cgroup("jr_worker", 512, [os.getpid()])
+    me = cgroup("jr_worker", 384, [os.getpid()])
     for c in (pg, me):
         (c / "memory.max_usage_in_bytes").write_text("0")
     server = subprocess.Popen([sys.executable, str(Path(__file__).with_name("mock_ats.py")), str(PORT)])

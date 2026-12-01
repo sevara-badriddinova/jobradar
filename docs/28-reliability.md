@@ -131,7 +131,7 @@ small code overlay on the verified current production image with
 
 Before deployment, run `bash test-reliability.sh IMAGE` in the package directory on
 a working Docker/Linux host. It runs the full suite against PostgreSQL 16 on an
-internal Docker network with 512 MiB worker and 256 MiB database memory limits.
+internal Docker network with 384 MiB worker (no swap) and 256 MiB database memory limits.
 Only a passing run writes evidence tied to the image ID and package manifest.
 Temporary test containers, volumes, network and test image are removed afterward.
 

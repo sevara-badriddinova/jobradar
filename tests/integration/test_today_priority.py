@@ -272,6 +272,6 @@ def test_migration_seeds_relevant_boards_from_scored_or_queued_jobs(scratch, mon
 
 # --- alerts: 90+ only ---------------------------------------------------------------------------
 
-def test_profile_alerts_only_on_90_and_above():
+def test_profile_alerts_at_80_and_digests_70_to_79():
     n = load_settings("profile.toml").notifications
-    assert n.immediate_min_score == 90 and n.digest_min_score == 90
+    assert n.immediate_min_score == 80 and n.digest_min_score == 70

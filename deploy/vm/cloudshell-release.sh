@@ -5,6 +5,7 @@
 #   bash deploy/vm/cloudshell-release.sh build    # package, build overlay, push, test the pushed digest
 #   bash deploy/vm/cloudshell-release.sh apply    # copy to the VM, run the guarded apply (rolls back on failure)
 #   bash deploy/vm/cloudshell-release.sh verify   # services, status files, scoring, budget
+#   bash deploy/vm/cloudshell-release.sh watchdog # after verify: watchdog on the new image, resets a hung VM
 # State lives in ~/jobradar-release. Nothing here prints a secret.
 set -euo pipefail
 PROJECT=jobradar-510801 ZONE=us-east1-b VM=jobradar-vm
@@ -134,7 +135,23 @@ journalctl -u jobradar-workers --since '-20min' --no-pager -o cat \
 VM
 }
 
+watchdog() {
+  # Lets the existing Cloud Run watchdog reset this one VM (no other compute rights).
+  local ref runtime=jobradar-runtime@$PROJECT.iam.gserviceaccount.com
+  ref=$(cat "$STATE/candidate")
+  gcloud iam roles describe jobradarVmReset --project "$PROJECT" >/dev/null 2>&1 ||
+    gcloud iam roles create jobradarVmReset --project "$PROJECT" --title='JobRadar VM reset' \
+      --permissions=compute.instances.reset --stage=GA --quiet
+  gcloud compute instances add-iam-policy-binding "$VM" --zone "$ZONE" --project "$PROJECT" \
+    --member "serviceAccount:$runtime" --role "projects/$PROJECT/roles/jobradarVmReset" --quiet >/dev/null
+  gcloud run jobs update jobradar-health --region us-east1 --project "$PROJECT" --image "$ref" \
+    --update-env-vars "JOBRADAR_RESET_VM=$ZONE/$VM" --quiet
+  gcloud run jobs execute jobradar-health --region us-east1 --project "$PROJECT" --wait --quiet
+  gcloud storage cat "gs://$PROJECT-jobradar-health/host.json"; echo
+  echo "Watchdog updated. It resets $VM only when host.json and progress.json are both 20+ minutes old."
+}
+
 case "${1:-}" in
-  check|build|apply|verify) "$1" ;;
-  *) echo "usage: $0 check|build|apply|verify"; exit 2 ;;
+  check|build|apply|verify|watchdog) "$1" ;;
+  *) echo "usage: $0 check|build|apply|verify|watchdog"; exit 2 ;;
 esac

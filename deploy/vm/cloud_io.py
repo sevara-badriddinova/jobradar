@@ -82,14 +82,22 @@ def upload_file(path, name):
         time.sleep(2 ** (attempt + 1))
 
 
-def publish_backup_health(state):
-    body = json.dumps(state).encode()
+def upload_json(name, state):
     url = f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o?" + urlencode(
-        {"uploadType": "media", "name": "backup.json"})
-    req = Request(url, data=body, headers={"Authorization": "Bearer " + token(),
+        {"uploadType": "media", "name": name})
+    req = Request(url, data=json.dumps(state).encode(), headers={"Authorization": "Bearer " + token(),
                   "Content-Type": "application/json"}, method="POST")
     with urlopen(req, timeout=30) as response:
         json.load(response)
+
+
+def heartbeat():
+    """Host liveness for the Cloud Run watchdog, independent of Docker and the app."""
+    upload_json("host.json", {"at": datetime.datetime.now(datetime.UTC).isoformat()})
+
+
+def publish_backup_health(state):
+    upload_json("backup.json", state)
     # Cleanup stays disabled until this exact release has a verified remote
     # backup. Reboot clears /run; the next successful backup enables it again.
     atomic_json(CONTROL / "backup.json", state)
@@ -244,7 +252,7 @@ if __name__ == "__main__":
         if sys.argv[1] == "prepare-rotated-env" and len(sys.argv) == 4:
             prepare_rotated_env(sys.argv[2], Path(sys.argv[3]))
         else:
-            {"configure": configure, "backup": backup}[sys.argv[1]]()
+            {"configure": configure, "backup": backup, "heartbeat": heartbeat}[sys.argv[1]]()
     except Exception as exc:
         print("VM operation failed:", type(exc).__name__, file=sys.stderr)
         raise SystemExit(1)

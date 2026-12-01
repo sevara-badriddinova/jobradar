@@ -142,3 +142,52 @@ def test_rejected_api_key_is_reported_by_name():
     assert "rejecting the API key" in worker_diagnosis({"runtime": runtime}, NOW)
     runtime["matching_auth_paused"] = False
     assert worker_diagnosis({"runtime": runtime}, NOW) is None
+
+
+class HungCloud(FakeCloud):
+    def __init__(self, host_at, progress_at):
+        super().__init__()
+        self.host_state = {"at": host_at.isoformat()} if host_at else {}
+        self.heartbeat = {"completed_at": progress_at.isoformat()}
+        self.resets, self.reset_error = [], None
+
+    def host(self):
+        return self.host_state
+
+    def reset_vm(self, vm):
+        if self.reset_error:
+            raise self.reset_error
+        self.resets.append(vm)
+
+
+def test_hung_vm_is_reset_once_per_hour_with_one_message_each():
+    old = NOW - timedelta(minutes=25)
+    cloud, tg = HungCloud(old, old), FakeTelegram()
+    for minutes in (0, 5, 55):
+        check(cloud, tg, "42", now=NOW + timedelta(minutes=minutes), vm="us-east1-b/jobradar-vm")
+    assert cloud.resets == ["us-east1-b/jobradar-vm"]
+    assert len(tg.messages) == 1 and "reset just now" in tg.messages[0]
+    check(cloud, tg, "42", now=NOW + timedelta(minutes=60), vm="us-east1-b/jobradar-vm")
+    assert len(cloud.resets) == 2 and len(tg.messages) == 2
+
+
+def test_no_reset_when_either_heartbeat_is_fresh_or_feature_is_off():
+    old = NOW - timedelta(minutes=25)
+    for cloud, vm in ((HungCloud(old, NOW), "z/vm"),          # host timer broken, app alive
+                      (HungCloud(NOW, old), "z/vm"),          # app paused (backup), host alive
+                      (HungCloud(None, old), "z/vm"),         # host timer not deployed yet
+                      (HungCloud(old, old), None)):           # JOBRADAR_RESET_VM unset
+        check(cloud, FakeTelegram(), "42", now=NOW, vm=vm)
+        assert cloud.resets == []
+
+
+def test_failed_reset_and_failed_alert_keep_the_cooldown():
+    old = NOW - timedelta(minutes=25)
+    cloud = HungCloud(old, old)
+    cloud.reset_error = httpx.ConnectError("down")
+    tg = FakeTelegram(TelegramError("no", maybe_delivered=False))
+    check(cloud, tg, "42", now=NOW, vm="z/vm")
+    assert cloud.state["reset_at"] == NOW.isoformat()
+    cloud.reset_error, tg.error = None, None
+    check(cloud, tg, "42", now=NOW + timedelta(minutes=5), vm="z/vm")
+    assert cloud.resets == [] and "reset failed" not in tg.messages[0]

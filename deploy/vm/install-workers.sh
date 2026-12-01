@@ -64,5 +64,22 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 UNIT
+cat > /etc/systemd/system/jobradar-heartbeat.service <<'UNIT'
+[Unit]
+Description=Tell the Cloud Run watchdog this VM is alive (host.json)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/jobradar/cloud_io.py heartbeat
+TimeoutStartSec=60
+UNIT
+cat > /etc/systemd/system/jobradar-heartbeat.timer <<'UNIT'
+[Unit]
+Description=Host heartbeat every five minutes; the watchdog resets the VM after 20 silent minutes
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
 echo 'Workers installed but not started. Use /opt/jobradar/workers.sh trial|enable|rollback|status.'

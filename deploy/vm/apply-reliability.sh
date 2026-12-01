@@ -114,6 +114,7 @@ systemctl start --no-block jobradar-workers
 docker compose up -d --no-deps listener
 python3 recovery.py verify --after "$after"
 systemctl enable --now jobradar-recovery.timer
+systemctl enable --now jobradar-heartbeat.timer
 committed=1
 rm -f "$saved/previous-runtime.env"
 echo "Reliability release active and recovery verified. Rollback files: $saved"

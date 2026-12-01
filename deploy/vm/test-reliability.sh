@@ -28,7 +28,7 @@ for i in $(seq 1 60); do
   sleep 1
 done
 [[ $(docker exec "$id-db" psql -U jobradar -d jobradar_reliability_test -Atc 'SHOW server_version_num') =~ ^16[0-9]{4}$ ]]
-docker run --name "$id-app" --network "$id" --memory 512m --memory-swap 1024m \
+docker run --name "$id-app" --network "$id" --memory 384m --memory-swap 384m \
   -v "$id-tools:/test-tools:ro" -w /test-tools/suite \
   -e JOBRADAR_TEST_DATABASE_URL=postgresql+psycopg://jobradar@db/jobradar_reliability_test \
   --entrypoint python "$image_id" -c 'import sys, jobradar; assert jobradar.__file__.startswith("/app/.venv/"), jobradar.__file__; sys.path.append("/test-tools"); import pytest; sys.exit(pytest.main(["-p", "no:cacheprovider", "-q"]))' | tee linux-pg16-tests.log
