@@ -7,14 +7,14 @@
 set -uo pipefail
 base=$1 tag=$2
 status=1
-trap 'echo "$status" > build-status' EXIT
+trap 'echo "$status" > build-status; exit 0' EXIT
 set -e
 
 # 1. The live image must hold exactly PRODUCTION_SOURCE (ref-manifest.txt from Cloud Shell).
 docker pull -q "$base" >/dev/null
 cid=$(docker create "$base")
 mkdir -p /tmp/base-src
-docker cp -q "$cid:/app/.venv/lib/python3.12/site-packages/jobradar" /tmp/base-src/
+docker cp "$cid:/app/.venv/lib/python3.12/site-packages/jobradar" /tmp/base-src/ >/dev/null
 docker rm "$cid" >/dev/null
 (cd /tmp/base-src && find jobradar \( -name '*.py' -o -name '*.mako' \) | LC_ALL=C sort | xargs sha256sum) > base-manifest.txt
 if ! diff base-manifest.txt ref-manifest.txt > source-diff.txt; then
@@ -24,7 +24,7 @@ echo "OK: production image source matches PRODUCTION_SOURCE"
 
 # 2. Overlay build and push; the test runs against the pushed digest.
 docker build -q -f reliability.Dockerfile --build-arg "BASE_IMAGE=$base" -t "$tag" .
-docker push -q "$tag" >/dev/null
+docker push "$tag" >/dev/null
 ref=$(docker inspect -f '{{index .RepoDigests 0}}' "$tag")
 echo "$ref" > candidate
 
