@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-MAX_MAINTENANCE_SECONDS = 3 * 3600
+MAX_MAINTENANCE_SECONDS = 5 * 3600  # a backup: drain + 4 h dump + archive check
 
 
 def read_json(path: Path) -> dict:

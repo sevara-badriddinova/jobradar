@@ -12,10 +12,13 @@ services:
     volumes:
       - /run/jobradar:/run/jobradar
     init: true
-    command: [worker, --discover, --collect-concurrency, "2", --byte-budget-mb, "64"]
+    command: [worker, --discover, --collect-concurrency, "1", --byte-budget-mb, "64"]
     # Measured peak under load with a 78 MB board: ~320 MiB anonymous RSS.
-    mem_limit: 512m
-    memswap_limit: 1024m
+    # 1 GB e2-micro: worker 384 + postgres 256 + listener 128 leaves ~200 MiB for
+    # the host. No swap for the worker: an over-limit worker is killed and
+    # restarted instead of pushing the whole VM into disk swap (the Nov 28 freeze).
+    mem_limit: 384m
+    memswap_limit: 384m
     stop_grace_period: 120s
     logging:
       driver: json-file

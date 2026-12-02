@@ -62,7 +62,7 @@ def low_load_backup(timeout=600):
     if maintenance(CONTROL):
         raise RuntimeError("another maintenance lease is active")
     now, token = time.time(), uuid.uuid4().hex
-    request = dict(kind="backup", token=token, started_at=now, expires_at=now + 3 * 3600)
+    request = dict(kind="backup", token=token, started_at=now, expires_at=now + 5 * 3600)
     atomic_json(CONTROL / "maintenance.json", request)
     try:
         deadline = time.monotonic() + timeout

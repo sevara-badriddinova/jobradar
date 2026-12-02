@@ -109,3 +109,15 @@ def test_cleanup_requires_a_recent_verified_backup(tmp_path):
     assert not cleanup_permitted(tmp_path, now=now+36*3600)
     atomic_json(tmp_path / "backup.json", {**value, "archive_verified": False})
     assert not cleanup_permitted(tmp_path, now=now+1)
+
+
+def test_backup_lease_outlasts_the_dump_and_workers_accept_it(tmp_path, monkeypatch):
+    # The workers ignore a lease longer than MAX_MAINTENANCE_SECONDS; the backup
+    # must also hold its lease for the whole 4-hour dump.
+    monkeypatch.setattr(recovery, "CONTROL", tmp_path)
+    monkeypatch.setattr(recovery, "worker_status", lambda: healthy(
+        quiesced=True, maintenance=read_json(tmp_path / "maintenance.json")))
+    with recovery.low_load_backup(timeout=1):
+        lease = maintenance(tmp_path)
+        assert lease and lease["expires_at"] - lease["started_at"] >= 4 * 3600
+    assert not (tmp_path / "maintenance.json").exists()

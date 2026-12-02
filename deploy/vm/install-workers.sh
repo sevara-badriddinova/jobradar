@@ -44,6 +44,8 @@ cat > /etc/systemd/system/jobradar-backup.service.d/10-workers.conf <<'UNIT'
 # Clear the old stop/resume hooks. The backup now drains only heavy work.
 ExecStartPre=
 ExecStopPost=
+# Drain (10 min) + dump (4 h) + archive check (30 min) + upload.
+TimeoutStartSec=18000
 UNIT
 cat > /etc/systemd/system/jobradar-recovery.service <<'UNIT'
 [Unit]
