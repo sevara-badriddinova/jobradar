@@ -92,12 +92,14 @@ def test_queue_commands_are_private_and_repeat_updates_are_idempotent(engine, se
         server.message_from(int(CHAT), "User", command)
         process_updates(engine, tg, CHAT)
         assert "Your jobs" in server.sent[-1]["text"]
-    assert len(server.sent) == 1
-    server.press("q:list:liked:0", chat_id=CHAT)
+    assert len(server.sent) == 3              # every typed command gets a visible answer
+    process_updates(engine, tg, CHAT)         # a repeated poll replays nothing
+    assert len(server.sent) == 3
+    server.press("q:list:liked:0", chat_id=CHAT, message_id=server.sent[-1]["message_id"])
     process_updates(engine, tg, CHAT)
     assert "Engineer a" in server.edited[-1]["text"]
     process_updates(engine, tg, CHAT)
-    assert len(server.sent) == 1
+    assert len(server.sent) == 3
 
 
 def test_persisted_summary_sends_after_restart_and_unknown_delivery_is_not_retried(engine, server, tg):
@@ -180,12 +182,10 @@ def test_rapid_clicks_are_saved_and_answered_before_edits_and_pending_summaries(
     assert process_updates(engine, tg, CHAT) == 2
     methods = [method for method, _ in server.calls]
     assert methods == ["getUpdates", "answerCallbackQuery", "answerCallbackQuery",
-                       "editMessageReplyMarkup", "sendMessage"]
+                       "deleteMessage", "sendMessage"]     # one removal for both clicks
     with engine.connect() as conn:
         assert conn.execute(select(job_reviews.c.choice)).scalar_one() == "IGNORED"
-    edited = next(payload for method, payload in server.calls if method == "editMessageReplyMarkup")
-    assert any(button["text"] == "✓ Not interested"
-               for buttons in edited["reply_markup"]["inline_keyboard"] for button in buttons)
+    assert server.deleted == [100]
 
 
 def test_large_queue_is_split_and_html_is_escaped(engine):

@@ -17,7 +17,7 @@ def scratch(database_url):
     name = "jobradar_migrations_test"
     with admin.connect() as conn:
         conn.execute(text(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        conn.execute(text(f"CREATE DATABASE {name}"))
+        conn.execute(text(f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"))
     engine = create_engine(admin.url.set(database=name))
     yield engine
     engine.dispose()
@@ -100,7 +100,12 @@ def test_review_migration_preserves_previous_button_choices(scratch):
             (1, "IGNORED"), (2, "APPLIED")]
 
 
-def test_publication_migration_removes_update_fallback_and_preserves_original_date(scratch):
+def test_publication_migration_removes_update_fallback_and_preserves_original_date(scratch, monkeypatch):
+    # Rows are ingested into an older schema with today's code: leave out the
+    # newer discovered_in_backfill column (written only for initial scans).
+    # ... and the newer raw_digest column (set only on pruned rows).
+    from tests.integration.helpers import ingest_with_an_older_schema
+    ingest_with_an_older_schema(monkeypatch)
     from datetime import UTC, datetime
     from alembic import command
     from jobradar.db import jobs

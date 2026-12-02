@@ -1,0 +1,17 @@
+# Used by `cloudshell-release.sh build`; the source is the packaged release directory.
+steps:
+  - id: build-and-test
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args: [cloudbuild-release.sh, '${_BASE}', '${_TAG}']
+  - id: upload-results
+    name: gcr.io/cloud-builders/gcloud
+    entrypoint: bash
+    args:
+      - -c
+      - >-
+        for f in build-status candidate source-diff.txt test-output.txt linux-pg16-tests.log
+        linux-pg16-tests-passed.txt; do [ -f "$$f" ] && gcloud storage cp -q "$$f" '${_RESULTS}/'; done; true
+timeout: 1800s
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from sqlalchemy import Text, case, column, func, literal, or_, select, text, update, values
+from sqlalchemy import Text, case, cast, column, exists, func, literal, or_, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import Connection
 
@@ -68,7 +68,7 @@ def _derived(job: Job) -> dict:
 def _find_original(conn: Connection, column, value: str):
     """Prefer a live canonical/reposted listing to a closed ancestor."""
     return conn.execute(
-        select(jobs_t.c.id, jobs_t.c.closed_at)
+        select(jobs_t.c.id, jobs_t.c.closed_at, jobs_t.c.source, jobs_t.c.board, jobs_t.c.source_job_id)
         .where(column == value, jobs_t.c.status != "DUPLICATE",
                or_(jobs_t.c.duplicate_of_id.is_(None), jobs_t.c.dedup_reason == "fingerprint"))
         .order_by(jobs_t.c.closed_at.is_not(None), jobs_t.c.id)
@@ -86,6 +86,23 @@ def _stable(raw, source: str):
     for key in VOLATILE_RAW_KEYS.get(source, ()):
         raw = raw.op("-")(literal(key, Text))
     return raw
+
+
+def raw_digest(raw, source: str):
+    """MD5 of the payload as ingestion compares it (jsonb text is canonical).
+    Stored on pruned rows, whose raw payload is emptied (see prune.py)."""
+    return func.md5(cast(_stable(raw, source), Text))
+
+
+def _raw_changed(payload, source: str):
+    # A pruned row keeps only the digest of its payload; every other row is
+    # compared as JSONB, exactly as before pruning existed.
+    return case((jobs_t.c.raw_digest.is_(None), _stable(jobs_t.c.raw, source).is_distinct_from(_stable(payload, source))),
+                else_=jobs_t.c.raw_digest.is_distinct_from(raw_digest(payload, source)))
+
+
+def _pruned():
+    return jobs_t.c.raw_digest.is_not(None)
 
 
 SNAPSHOT_DIGEST_VERSION = 1
@@ -111,6 +128,12 @@ def snapshot_digest(source: str, jobs: list[Job], *, complete: bool, max_age_day
         h.update(b"\n")
         h.update(entry.encode())
     return h.hexdigest()
+
+
+def _is_initial_scan(conn: Connection, source: str, board: str, existing: dict) -> bool:
+    """No open postings stored for this board yet (index-only, ix_jobs_open_by_board)."""
+    return not existing and not conn.execute(select(exists().where(
+        jobs_t.c.source == source, jobs_t.c.board == board, jobs_t.c.closed_at.is_(None)))).scalar()
 
 
 def ingest_snapshot(
@@ -160,8 +183,8 @@ def ingest_snapshot(
         rows = conn.execute(select(
             jobs_t.c.id, jobs_t.c.source_job_id, jobs_t.c.title, jobs_t.c.location,
             jobs_t.c.url, jobs_t.c.description_hash, jobs_t.c.closed_at, jobs_t.c.posted_at,
-            _stable(jobs_t.c.raw, source).is_distinct_from(_stable(incoming.c.payload, source))
-            .label("raw_changed"), jobs_t.c.company
+            _raw_changed(incoming.c.payload, source).label("raw_changed"), jobs_t.c.company,
+            _pruned().label("pruned")
         ).join(incoming, jobs_t.c.source_job_id == incoming.c.sid).where(jobs_t.c.source == source))
         existing.update((r.source_job_id, r) for r in rows)
     result.seen = len(existing)
@@ -196,19 +219,31 @@ def ingest_snapshot(
                 update(jobs_t).where(jobs_t.c.id == row.id).values(
                     company=job.company, title=job.title, location=job.location, url=job.url,
                     description=job.description, posted_at=job.posted_at,
-                    raw=job.raw, content_changed_at=func.now(), **d,
+                    raw=job.raw, raw_digest=None, content_changed_at=func.now(), **d,
                 )
             )
             result.changed += 1
         elif row.posted_at != job.posted_at:
             # Sources can add/correct publication dates without changing the text.
+            # A pruned row gets its content back: it is about to be filtered again.
+            restore = {"description": job.description, "raw_digest": None} if row.pruned else {}
             conn.execute(update(jobs_t).where(jobs_t.c.id == row.id)
-                         .values(posted_at=job.posted_at, raw=job.raw,
+                         .values(posted_at=job.posted_at, raw=job.raw, **restore,
                                  filtered_at=case((jobs_t.c.status.in_([
                                      "DISCOVERED", "REPOSTED", "FILTERED", "MATCHED", "NOTIFIED"
                                  ]), None), else_=jobs_t.c.filtered_at)))
+        elif row.pruned and row.closed_at is not None:
+            # Reopened unchanged: it is filtered again, so it needs its content.
+            conn.execute(update(jobs_t).where(jobs_t.c.id == row.id).values(
+                description=job.description, raw=job.raw, raw_digest=None))
 
     # --- Unknown IDs: levels 2 and 3, then insert ---------------------------
+    # A board with no open postings yet is on its initial scan: everything it
+    # lists is backlog, not news (see recency.py). Index-only check
+    # (ix_jobs_open_by_board); a board whose postings all closed counts as
+    # initial too, which only errs towards fewer alerts.
+    backfill = _is_initial_scan(conn, source, board, existing)
+    listed = set(ids)
     for sid, job in snapshot.items():
         if sid in existing:
             continue
@@ -220,7 +255,12 @@ def ingest_snapshot(
         elif (hit := _find_original(conn, jobs_t.c.fingerprint, d["fingerprint"])):
             # Same company+title+location under a new ID. If the original is
             # gone it's a repost; if it's still open, it's a parallel listing.
-            status = "REPOSTED" if hit.closed_at is not None else "DUPLICATE"
+            # An original on this same board that this complete snapshot no
+            # longer lists is being closed right now (close detection runs
+            # below): that is a repost too, not a duplicate of a live posting.
+            leaving = (complete and hit.source == source and hit.board == board
+                       and hit.source_job_id not in listed)
+            status = "REPOSTED" if hit.closed_at is not None or leaving else "DUPLICATE"
             original_id, reason = hit.id, "fingerprint"
 
         new_id = conn.execute(
@@ -229,7 +269,8 @@ def ingest_snapshot(
                 source=source, board=board, source_job_id=sid, company=job.company,
                 title=job.title, location=job.location, url=job.url,
                 description=job.description, posted_at=job.posted_at, raw=job.raw,
-                status=status, duplicate_of_id=original_id, dedup_reason=reason, **d,
+                status=status, duplicate_of_id=original_id, dedup_reason=reason,
+                **({"discovered_in_backfill": True} if backfill else {}), **d,
             )
             .on_conflict_do_nothing(constraint="uq_jobs_source_job")
             .returning(jobs_t.c.id)

@@ -14,9 +14,11 @@ from urllib.parse import quote
 import httpx
 
 from jobradar.telegram import Telegram, TelegramError
+from jobradar.runtime import status_ok
 
 log = logging.getLogger(__name__)
 STATE_OBJECT = "incident.json"
+HUNG_VM = "The VM stopped responding (no host heartbeat for 20 minutes). The watchdog resets it, at most once an hour."
 
 
 def timestamp(value):
@@ -36,6 +38,55 @@ def diagnosis(executions, now, *, stale_minutes=30, last_progress=None):
     if not last_progress or now - timestamp(last_progress) > timedelta(minutes=stale_minutes):
         return f"No successful scan has completed in the last {stale_minutes} minutes. The worker or scheduler may be stalled."
     return None
+
+
+def worker_diagnosis(progress, now):
+    # Older cycle heartbeats remain readable during a rolling deployment.
+    if not isinstance(progress, dict):
+        return diagnosis([], now, last_progress=progress)
+    runtime = progress.get("runtime", {})
+    if not isinstance(runtime, dict):
+        return "Worker health record is invalid; app health is unknown."
+    if not status_ok(runtime, now=now.timestamp(), max_age=1800):
+        return "Worker health is missing, stale, or a required stage is stopped or stalled."
+    if runtime.get("collection_stalled"):
+        return "A collection exceeded its execution deadline."
+    if runtime.get("listener") is not None:
+        listener = runtime["listener"]
+        if not 0 <= now.timestamp() - listener.get("checked_at", 0) <= 1800 or listener.get("error"):
+            return "Telegram listener is stale or reporting connection errors."
+    if runtime.get("notify_fail_streak", 0) >= 3:
+        return "Telegram notification delivery is repeatedly failing."
+    if runtime.get("matching_auth_paused"):
+        return "The AI provider is rejecting the API key; matching is paused with work kept queued."
+    if runtime.get("match_fail_streak", 0) >= 3 and not runtime.get("matching_budget_paused"):
+        return "AI matching is repeatedly failing."
+    if any(s.get("state") == "error" for s in runtime.get("stages", {}).values()):
+        return "A pipeline stage is retrying errors; inspect worker logs."
+    return None
+
+
+def vm_hung(host, progress, now, *, stale_minutes=20):
+    """True only when both independent VM writers went quiet: the host timer
+    (host.json) and the worker heartbeat (progress.json). A missing host.json
+    means the host timer is not deployed: never reset on that."""
+    def stale(value):
+        return now - timestamp(value) > timedelta(minutes=stale_minutes)
+    try:
+        host_stale = stale(host["at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    try:
+        return host_stale and stale(progress["completed_at"] if isinstance(progress, dict) else progress)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return host_stale
+
+
+def reset_due(previous, now, *, cooldown_minutes=60):
+    try:
+        return now - timestamp(previous["reset_at"]) >= timedelta(minutes=cooldown_minutes)
+    except (KeyError, TypeError, ValueError):
+        return True
 
 
 def backup_diagnosis(backup, now, *, max_age_hours=36):
@@ -88,10 +139,22 @@ class CloudHealth:
         return response.json()["generation"]
 
     def progress(self):
-        return self.read(state_object="progress.json")[0].get("completed_at")
+        value = self.read(state_object="progress.json")[0]
+        return value if "runtime" in value else value.get("completed_at")
+
+    def host(self):
+        return self.read(state_object="host.json")[0]
+
+    def reset_vm(self, vm):
+        """vm is "ZONE/NAME". A hard reset, like pressing the power button."""
+        zone, name = vm.split("/")
+        project = self.parent.split("/")[1]
+        response = self.client.post(f"https://compute.googleapis.com/compute/v1/projects/{project}"
+                                    f"/zones/{zone}/instances/{name}/reset", headers=self.headers)
+        response.raise_for_status()
 
 
-def record_progress():
+def record_progress(runtime=None):
     """Optional cloud heartbeat, called only after every requested stage finishes."""
     if not os.environ.get("JOBRADAR_HEALTH_BUCKET"):
         return
@@ -101,30 +164,48 @@ def record_progress():
             os.environ.get("JOBRADAR_POLL_JOB", "jobradar-poll"), os.environ["JOBRADAR_HEALTH_BUCKET"],
             state_object="progress.json")
         _, generation = cloud.read()
-        cloud.write({"completed_at": datetime.now(UTC).isoformat()}, generation)
+        cloud.write({"completed_at": datetime.now(UTC).isoformat(),
+                     **({"runtime": runtime} if runtime is not None else {})}, generation)
 
 
-def check(cloud, tg, chat_id, *, now=None, check_backups=False):
+def check(cloud, tg, chat_id, *, now=None, check_backups=False, vm=None):
     now = now or datetime.now(UTC)
     previous, generation = cloud.read()
+    reset = False
     try:
-        reason = diagnosis(cloud.executions(), now, last_progress=cloud.progress())
-        if check_backups:
-            backup_reason = backup_diagnosis(cloud.read(state_object="backup.json")[0], now)
-            reason = " ".join(r for r in (reason, backup_reason) if r) or None
+        # The VM owns the pipeline. Retired Cloud Run executions are neither a
+        # prerequisite for monitoring nor evidence of current VM health.
+        progress = cloud.progress()
+        if vm and vm_hung(cloud.host(), progress, now):
+            # A hung VM never restarts itself; app stalls are the VM recovery timer's job.
+            reason, reset = HUNG_VM, reset_due(previous, now)
+        else:
+            reason = worker_diagnosis(progress, now)
+            if check_backups:
+                backup_reason = backup_diagnosis(cloud.read(state_object="backup.json")[0], now)
+                reason = " ".join(r for r in (reason, backup_reason) if r) or None
     except httpx.HTTPError:
         # A broken observation API must not be reported as healthy.
         reason = "The health monitor cannot read scan status from Google Cloud. App health is unknown."
     state = {"status": "down" if reason else "healthy", "reason": reason,
-             "checked_at": now.isoformat()}
-    if previous.get("status") == state["status"] and previous.get("reason") == reason:
+             "checked_at": now.isoformat(),
+             **({"reset_at": now.isoformat()} if reset else
+                {"reset_at": previous["reset_at"]} if "reset_at" in previous else {})}
+    if not reset and previous.get("status") == state["status"] and previous.get("reason") == reason:
         log.info("health unchanged: %s", state["status"])
         return 0
     # Commit the claim before Telegram I/O. Conditional writes prevent duplicate
     # messages from overlapping monitor executions, without consulting Neon.
     claimed = cloud.write(state, generation)
     if claimed is None:
-        return 0
+        return 0  # another monitor claimed this incident (and any reset)
+    if reset:
+        try:
+            cloud.reset_vm(vm)
+            reason += " It was reset just now."
+        except httpx.HTTPError as exc:
+            log.error("VM reset failed: %s", type(exc).__name__)
+            reason += " The automatic reset failed; reset it in the Cloud console."
     if not previous and not reason:
         return 0  # establishing a healthy baseline is quiet
     body = ("🚨 <b>JobRadar needs attention</b>\n" + html.escape(reason) +
@@ -134,7 +215,8 @@ def check(cloud, tg, chat_id, *, now=None, check_backups=False):
         tg.send_message(chat_id, body, max_attempts=1, http_timeout=10)
     except TelegramError as exc:
         if not exc.maybe_delivered:
-            cloud.write(previous, claimed)  # definite failure: retry next check
+            # Definite failure: retry the message next check, but keep the reset cooldown.
+            cloud.write({**previous, **{k: state[k] for k in ("reset_at",) if k in state}}, claimed)
         # Unknown delivery stays claimed: never spam on a lost HTTP response.
         log.error("health alert delivery failed (%s); delivery uncertain=%s", type(exc).__name__, exc.maybe_delivered)
         return 1
@@ -151,7 +233,8 @@ def main():
                 os.environ.get("JOBRADAR_REGION", "us-east1"),
                 os.environ.get("JOBRADAR_POLL_JOB", "jobradar-poll"), os.environ["JOBRADAR_HEALTH_BUCKET"])
             return check(cloud, Telegram(os.environ["TELEGRAM_BOT_TOKEN"], client), os.environ["TELEGRAM_CHAT_ID"],
-                         check_backups=os.environ.get("JOBRADAR_CHECK_BACKUPS") == "1")
+                         check_backups=os.environ.get("JOBRADAR_CHECK_BACKUPS") == "1",
+                         vm=os.environ.get("JOBRADAR_RESET_VM"))
     except Exception as exc:
         # Never log tokens, connection strings, HTTP headers, or raw responses.
         log.error("health monitor failed: %s", type(exc).__name__)

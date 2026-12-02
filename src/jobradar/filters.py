@@ -12,18 +12,24 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, case, func, or_, select, text, true, update
+from sqlalchemy import and_, case, func, not_, or_, select, text, true, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.dialects.postgresql import insert
 
 from jobradar.collectors import COLLECTORS
 from jobradar.db import jobs, app_state
+from jobradar import geo
 from jobradar.dedup import normalize_key
-from jobradar.settings import FilterSettings
-from jobradar.recency import publication_reason, recent_jobs
+from jobradar.queue import drop_tasks
+from jobradar.settings import TITLE_EXCLUDE_BEFORE_20261028, FilterSettings
+from jobradar.recency import discovered_recently, publication_reason, recent_jobs
 from jobradar.query_fields import location_raw
+from jobradar.sponsorship_review import UNKNOWN_REASON, hold, kept_fingerprints, release_held, resolve
 
 log = logging.getLogger(__name__)
+
+# Reason for a pruned job (content emptied by prune.py) that the rules reach again.
+PRUNED_REASON = "content pruned: posting text no longer stored"
 
 # --- title ---------------------------------------------------------------------
 
@@ -95,11 +101,19 @@ _NO_SPONSORSHIP = re.compile("|".join([
     r"\bno\s+" + _SPONSOR + r"\b",
     r"\b" + _SPONSOR + r"\s*:\s*(?:no|not available|none)\b",
     r"\b(?:u\.?\s?s\.?|united states)\s+citizen(?:ship)?\s+(?:is\s+|are\s+)?(?:required|only|mandatory)",
-    r"\bmust\s+be\s+(?:a\s+)?(?:u\.?\s?s\.?|united states)\s+(?:citizen|person)",
+    r"\bmust\s+be\s+(?:an?\s+)?(?:\(?[ivx1-9]\)\s*)?(?:u\.?\s?s\.?|united states)\s+(?:citizen|person)",
     r"\b(?:u\.?\s?s\.?|united states)\s+citizens\s+only",
-    r"\b(?:security|secret|top secret|ts/sci|ts)\s+clearance\s+(?:is\s+)?(?:required|needed|mandatory)",
+    r"(?<!not )(?<!n't )\b(?:requires?|requiring|must\s+(?:hold|have|possess)|proof\s+of)\s+"
+    r"(?:current\s+|active\s+)?(?:u\.?\s?s\.?|united states)\s+citizenship",
+    r"\b(?:open|available|limited|restricted)\s+(?:only\s+)?to\s+(?:u\.?\s?s\.?|united states)\s+citizens",
+    r"\bmust\s+be\s+(?:a\s+)?citizens?\s+of\s+the\s+united\s+states",
+    r"\b(?:ability|able|eligible|eligibility)\s+(?:to\s+)?(?:obtain|get|hold)\s+(?:and\s+maintain\s+)?"
+    r"(?:an?\s+)?(?:active\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?(?:security|secret|top secret|ts/sci|public trust)\s+clearance",
+    r"(?<!not )(?<!n't )\brequires?\s+(?:an?\s+)?(?:active\s+|current\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?"
+    r"(?:security|secret|top secret|ts/sci|public trust)\s+clearance",
+    r"\b(?:security|secret|top secret|ts/sci|ts|public trust)\s+clearance\s+(?:is\s+)?(?:required|needed|mandatory)",
     r"\b(?:must|required to|need to|will need to)\s+(?:have|hold|possess|obtain|be able to obtain|maintain)\s+"
-    r"(?:an?\s+)?(?:active\s+|current\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?(?:security|secret|top secret|ts/sci)\s+clearance",
+    r"(?:an?\s+)?(?:active\s+|current\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?(?:security|secret|top secret|ts/sci|public trust)\s+clearance",
     r"\bitar\b[^.\n]{0,80}\bu\.?s\.?\s+persons?\b|\bu\.?s\.?\s+persons?\b[^.\n]{0,80}\bitar\b",
 ]), re.IGNORECASE)
 
@@ -192,33 +206,76 @@ _US_STATE_CODE = re.compile(r",\s*(" + "|".join(_US_STATES) + r")\b")  # "Austin
 _CA_PROVINCE_CODE = re.compile(r",\s*(ON|BC|QC|AB|MB|NS|NB|SK|NL|PE)\b")  # "Toronto, ON"
 
 
+_US_WORDS.add("new england")      # the US region, not England
+# Regions containing "america" that are not the US ("Remote - Latin America").
+_NOT_US_AMERICA = re.compile(r"\b(?:latin|south|central) america\b")
+_NON_US_WORDS |= {"latin america", "south america", "central america"} | geo.COUNTRIES | geo.CITIES
+_NON_US_PATTERN = re.compile(r"(?:^| )(?:" + "|".join(sorted(map(re.escape, _NON_US_WORDS), key=len, reverse=True))
+                             + r")(?: |$)")
+# Workday's structured prefix: "DEU - Saxony - Dresden", "IND - HR - NOIDA", "PHL Quezon City".
+_ISO3_PREFIX = re.compile(r"([A-Z]{3})(?:\s*[-,]\s*\S|\s+[A-Z]|\s*$)")
+# Labels that may include the US, so they never prove a job is abroad.
+_GENERIC_PLACE = re.compile(r"\b(?:remote|anywhere|hybrid|flexible|virtual|distributed|various|multiple|"
+                            r"locations?|wfh|work from home|home based|homebased|global|worldwide)\b")
+
+
+def _iso3(location: str) -> str | None:
+    match = _ISO3_PREFIX.match(location.strip())
+    return match[1] if match and match[1] in geo.ISO3 else None
+
+
 def _place(location: str) -> str:
-    """'us', 'non-us' or 'unknown' for one location string."""
+    """'us', 'non-us' or 'unknown' for one location string. Any US signal wins."""
     if re.fullmatch(r"[A-Z]{2}", location.strip()):  # ISO-2 country code (Lever)
         return "us" if location.strip() == "US" else "non-us"
     text = normalize_key(location)
-    if _US_STATE_CODE.search(location) or any(_has_phrase(text, w) for w in _US_WORDS):
+    us_text = _NOT_US_AMERICA.sub(" ", text)
+    if _US_STATE_CODE.search(location) or any(_has_phrase(us_text, w) for w in _US_WORDS):
         return "us"
-    if _CA_PROVINCE_CODE.search(location) or any(_has_phrase(text, w) for w in _NON_US_WORDS):
+    if code := _iso3(location):
+        return "us" if code in geo.US_ISO3 else "non-us"
+    if _CA_PROVINCE_CODE.search(location) or _NON_US_PATTERN.search(text):
         return "non-us"
     return "unknown"
 
 
+def _is_country(location: str) -> bool:
+    """A country-level field (name, ISO-2 or ISO-3 code), not just a city."""
+    stripped = location.strip()
+    return (bool(re.fullmatch(r"[A-Z]{2}", stripped)) or _iso3(stripped) is not None
+            or normalize_key(stripped) in geo.COUNTRIES)
+
+
 def location_reason(locations: list[str]) -> str | None:
-    """Reject only if every known location is outside the US; "Remote" alone passes."""
-    places = [_place(loc) for loc in locations]
-    if places and all(p == "non-us" for p in places):
-        return f"location: {locations[0]}"
-    return None
+    """Reject only when the job is clearly outside the US.
+
+    Any US location passes, and so does a generic label ("Remote", "Hybrid",
+    "2 Locations") that may include the US. Otherwise every location being
+    outside the US rejects, and so does a non-US *country* field next to place
+    names we cannot classify: Workday's "DEU - Saxony - Dresden" with country
+    "Germany", Workable's "Ha Noi" with "Vietnam"/"VN". A city we don't know next
+    to a foreign *city* ("Raleigh" + "London") still passes.
+    """
+    places = [(loc, _place(loc)) for loc in locations]
+    if not places or any(p == "us" for _, p in places):
+        return None
+    abroad = [loc for loc, p in places if p == "non-us"]
+    unknown = [loc for loc, p in places if p == "unknown"]
+    if not abroad or any(_GENERIC_PLACE.search(normalize_key(loc)) for loc in unknown):
+        return None
+    if unknown and not any(_is_country(loc) for loc in abroad):
+        return None
+    return f"location: {locations[0]}"
 
 
 # --- putting it together ----------------------------------------------------------
 
 def reject_reason(*, source: str, title: str, location: str | None, description: str,
                   raw: dict, settings: FilterSettings, needs_sponsorship: bool = False,
-                  posted_at=None) -> str | None:
+                  posted_at=None, first_seen_at=None, backfill: bool = False) -> str | None:
     """Why this job should be rejected, or None if it passes every hard filter."""
-    if reason := publication_reason(posted_at, settings.max_posting_age_days):
+    if reason := publication_reason(posted_at, settings.max_posting_age_days, first_seen_at=first_seen_at,
+                                    backfill=backfill, discovery_days=settings.max_discovery_age_days):
         return reason
     if reason := title_reason(title, settings):
         return reason
@@ -226,13 +283,53 @@ def reject_reason(*, source: str, title: str, location: str | None, description:
     if years is not None and years > settings.max_years_required:
         return f"experience: requires {years}+ years"
     if needs_sponsorship and (reason := sponsorship_reason(description)):
-        return reason
-    if settings.require_explicit_sponsorship and not sponsorship_evidence(description):
-        return "visa: no explicit sponsorship or STEM OPT support in this posting"
+        return reason                                   # explicit refusal: rejected
     if settings.us_only:
         extra = COLLECTORS[source].locations(raw) if source in COLLECTORS else []
-        return location_reason([loc for loc in [location, *extra] if loc])
+        if reason := location_reason([loc for loc in [location, *extra] if loc]):
+            return reason
+    if settings.require_explicit_sponsorship and not sponsorship_evidence(description):
+        # Neither support nor refusal: held for the user's review (no AI, no
+        # alert). Last, so only jobs that pass every other filter are held.
+        return UNKNOWN_REASON
     return None
+
+
+def _signature(policy: dict, needs_sponsorship: bool, *, version: int) -> str:
+    return hashlib.sha256(json.dumps({"filters": policy, "needs_sponsorship": needs_sponsorship,
+                                      "version": version}, sort_keys=True).encode()).hexdigest()
+
+
+def _tightened_title_signatures(policy: dict, needs_sponsorship: bool) -> set[str]:
+    """Signatures of the same policy with an earlier, smaller default title
+    exclusion list, in its original order (the current list must extend it)."""
+    current = policy.get("title_must_exclude") or []
+    earlier = [list(TITLE_EXCLUDE_BEFORE_20261028)]
+    return {_signature({**policy, "title_must_exclude": old}, needs_sponsorship, version=6)
+            for old in earlier if old != current and set(old) <= set(current)}
+
+
+def recheck_titles(conn: Connection, settings: FilterSettings) -> tuple[int, Counter]:
+    """Apply the title rules to open jobs that are not filtered (passed, matched
+    but unsent, reposted) and reject the ones that now fail. Their queued AI
+    tasks are dropped. Uses the (status, first_seen_at) index; no heap scan."""
+    rows = conn.execute(select(jobs.c.id, jobs.c.title).where(
+        jobs.c.closed_at.is_(None), jobs.c.status.in_(["DISCOVERED", "REPOSTED", "MATCHED"]))).all()
+    decisions: dict[str, list[int]] = {}
+    for row in rows:
+        reason = title_reason(row.title, settings)
+        if reason:
+            decisions.setdefault(reason, []).append(row.id)
+    rejected = Counter()
+    for reason, ids in decisions.items():
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            conn.execute(update(jobs).where(jobs.c.id.in_(chunk)).values(
+                status="FILTERED", filter_reason=reason, filtered_at=func.now()))
+            resolve(conn, chunk, reason)
+            drop_tasks(conn, "match", chunk)
+        rejected[reason] += len(ids)
+    return len(rows), rejected
 
 
 @dataclass
@@ -253,11 +350,42 @@ def run_filters(conn: Connection, settings: FilterSettings, *, recheck: bool = F
     An enabled posting-age cutoff is rechecked every run, including NOTIFIED
     jobs, while application facts and review choices are retained.
     """
-    signature = hashlib.sha256(json.dumps({"filters": settings.model_dump(),
-        "needs_sponsorship": needs_sponsorship, "version": 5}, sort_keys=True).encode()).hexdigest()
+    # The discovery window is left out on purpose: it only widens freshness for
+    # postings first seen in the last 72 h, which migration 0014 re-queues, and
+    # a full recheck (several heap scans of jobs, one transaction) is not worth
+    # that on the VM's disk. Including it (even unset) would force one on deploy.
+    # require_explicit_sponsorship is left out too: it only decides whether a
+    # posting that is silent about sponsorship is held for review or scored.
+    # Turning it off releases exactly the held rows (below); turning it on holds
+    # new postings and send-time eligibility blocks unsent silent ones. Neither
+    # needs a full recheck.
+    policy = settings.model_dump(exclude={"max_discovery_age_days", "require_explicit_sponsorship"})
+    signature = _signature(policy, needs_sponsorship, version=6)
     previous = conn.execute(select(app_state.c.value).where(app_state.c.key == "filter_context")).scalar_one_or_none()
-    recheck = recheck or previous != signature
+    # Version 5 signatures included require_explicit_sponsorship. Accept either
+    # value of it, so this upgrade alone does not force a full recheck.
+    legacy = {_signature({**policy, "require_explicit_sponsorship": value}, needs_sponsorship, version=5)
+              for value in (True, False)}
+    # Title exclusions were only added since the stored signature: that can only
+    # reject more jobs, so re-checking titles of the jobs not filtered yet is
+    # enough. A full recheck (heap scans, row locks held for minutes on the VM)
+    # is reserved for real policy changes.
+    titles_tightened = (not recheck and previous is not None and previous != signature
+                        and previous not in legacy
+                        and previous in _tightened_title_signatures(policy, needs_sponsorship))
+    recheck = recheck or (previous != signature and previous not in legacy and not titles_tightened)
     result = FilterResult()
+    if titles_tightened:
+        checked, rejected = recheck_titles(conn, settings)
+        result.rejected.update(rejected)
+        log.info("filters: title exclusions added; %d unfiltered open job(s) rechecked by title, "
+                 "%d now rejected", checked, rejected.total())
+    if not settings.require_explicit_sponsorship:
+        released = release_held(conn)
+        if released:
+            log.info("filters: %d job(s) held for a sponsorship review released for scoring", len(released))
+            if only_ids is not None:
+                only_ids = [*only_ids, *released]
     statuses = ["DISCOVERED", "REPOSTED", "FILTERED", "MATCHED"]
     if settings.max_posting_age_days is not None:
         statuses.append("NOTIFIED")
@@ -283,15 +411,22 @@ def run_filters(conn: Connection, settings: FilterSettings, *, recheck: bool = F
             ("posting date: unavailable", jobs.c.posted_at.is_(None)),
             ("posting date: in the future", jobs.c.posted_at > now),
             (f"posting date: older than {settings.max_posting_age_days} days",
-             jobs.c.posted_at < now - timedelta(days=settings.max_posting_age_days)),
+             and_(jobs.c.posted_at < now - timedelta(days=settings.max_posting_age_days),
+                  not_(discovered_recently(settings.max_posting_age_days,
+                                           settings.max_discovery_age_days, now)))),
         ]
         # Once rejected for an old/missing date, a row needs no daily heap
         # scan. Ingestion clears filtered_at after date/content changes, and
         # policy changes deliberately recheck everything. Future dates remain
         # eligible for the moving time window.
-        expiry_candidates = or_(jobs.c.filtered_at.is_(None), jobs.c.status != "FILTERED",
-            jobs.c.filter_reason.is_(None), jobs.c.filter_reason.not_like("posting date:%"),
-            jobs.c.filter_reason == "posting date: in the future")
+        # Content rejections (title/visa/experience/location) are final until
+        # the posting or the policy changes (ingestion clears filtered_at; a
+        # policy change rechecks everything), so they are never relabelled as
+        # expired: that rewrote thousands of rows a day for nothing and kept
+        # them in the expiry index. This set is a subset of ix_jobs_expiry_active's
+        # predicate (0012), so that small index still serves these UPDATEs.
+        expiry_candidates = or_(jobs.c.status != "FILTERED", jobs.c.filtered_at.is_(None),
+            jobs.c.filter_reason.is_(None), jobs.c.filter_reason == "posting date: in the future")
         for reason, predicate in reasons:
             count = conn.execute(update(jobs).where(active, predicate,
                 true() if recheck else expiry_candidates,
@@ -300,40 +435,69 @@ def run_filters(conn: Connection, settings: FilterSettings, *, recheck: bool = F
                     status="FILTERED", filter_reason=reason, filtered_at=func.now())).rowcount
             if count:
                 result.rejected[reason] += count
-    pending = active if recheck else and_(active, or_(jobs.c.filtered_at.is_(None),
-        jobs.c.filter_reason == "posting date: in the future"))
-    pending = and_(pending, recent_jobs(settings.max_posting_age_days, now))
+    if recheck:
+        pending = and_(active, recent_jobs(settings.max_posting_age_days, now,
+                                           settings.max_discovery_age_days))
+    else:
+        # Exactly the ix_jobs_pending_active predicate, nothing else: a posted_at
+        # range here made PostgreSQL walk the date index over every recent open
+        # job (~30k heap pages per sweep in production) to find a handful of
+        # pending rows. The publication window is checked in Python instead.
+        pending = and_(active, or_(jobs.c.filtered_at.is_(None),
+                                   jobs.c.filter_reason == "posting date: in the future"))
     decisions: dict[str | None, list[int]] = {}
     # Read small metadata first: excluded titles never need a description.
     cursor = 0
     while True:
-        rows = conn.execute(select(jobs.c.id, jobs.c.title).where(pending, jobs.c.id > cursor)
-                            .order_by(jobs.c.id).limit(250)).all()
+        rows = conn.execute(select(jobs.c.id, jobs.c.title, jobs.c.posted_at, jobs.c.first_seen_at,
+                                   jobs.c.discovered_in_backfill)
+                            .where(pending, jobs.c.id > cursor).order_by(jobs.c.id).limit(250)).all()
         if not rows:
             break
         cursor = rows[-1].id
         body_ids = []
         for row in rows:
-            reason = title_reason(row.title, settings)
+            reason = (publication_reason(row.posted_at, settings.max_posting_age_days, now,
+                                         first_seen_at=row.first_seen_at, backfill=row.discovered_in_backfill,
+                                         discovery_days=settings.max_discovery_age_days)
+                      or title_reason(row.title, settings))
             if reason:
                 decisions.setdefault(reason, []).append(row.id)
             else:
                 body_ids.append(row.id)
         if body_ids:
-            query = select(jobs.c.id, jobs.c.source, jobs.c.title, jobs.c.location,
-                           jobs.c.description, location_raw(), jobs.c.posted_at).where(jobs.c.id.in_(body_ids))
+            query = select(jobs.c.id, jobs.c.source, jobs.c.title, jobs.c.location, jobs.c.fingerprint,
+                           jobs.c.description, location_raw(), jobs.c.posted_at, jobs.c.first_seen_at,
+                           jobs.c.discovered_in_backfill, jobs.c.raw_digest).where(jobs.c.id.in_(body_ids))
+            held = []
             for row in conn.execute(query):
-                reason = reject_reason(source=row.source, title=row.title, location=row.location,
+                # A pruned job has no text to judge. Pruning only takes jobs no
+                # posting-date rule can accept, so this is reached only if the
+                # rules were widened later; never pass such a job to the AI.
+                reason = PRUNED_REASON if row.raw_digest is not None else reject_reason(
+                    source=row.source, title=row.title, location=row.location,
                     description=row.description, raw=row.raw, settings=settings,
-                    needs_sponsorship=needs_sponsorship, posted_at=row.posted_at)
-                decisions.setdefault(reason, []).append(row.id)
+                    needs_sponsorship=needs_sponsorship, posted_at=row.posted_at,
+                    first_seen_at=row.first_seen_at, backfill=row.discovered_in_backfill)
+                if reason == UNKNOWN_REASON:
+                    held.append(row)
+                else:
+                    decisions.setdefault(reason, []).append(row.id)
+            kept = kept_fingerprints(conn, [r.fingerprint for r in held])
+            for row in held:   # the user kept this role from the review queue: normal pipeline
+                decisions.setdefault(None if row.fingerprint in kept else UNKNOWN_REASON, []).append(row.id)
 
     for reason, ids in decisions.items():
         # Passing keeps MATCHED jobs matched; only FILTERED ones come back as DISCOVERED.
         status = case((jobs.c.status == "FILTERED", "DISCOVERED"), else_=jobs.c.status) if reason is None else "FILTERED"
         for start in range(0, len(ids), 500):
-            conn.execute(update(jobs).where(jobs.c.id.in_(ids[start:start + 500])).values(
+            chunk = ids[start:start + 500]
+            conn.execute(update(jobs).where(jobs.c.id.in_(chunk)).values(
                 status=status, filter_reason=reason, filtered_at=func.now()))
+            if reason == UNKNOWN_REASON:
+                hold(conn, chunk)
+            else:
+                resolve(conn, chunk, reason or "passed")
         if reason is None:
             result.passed = len(ids)
             result.passed_ids = list(ids)

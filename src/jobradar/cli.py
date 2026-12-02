@@ -29,8 +29,9 @@ import sys
 import httpx
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
 
@@ -248,10 +249,15 @@ def cmd_match(args) -> int:
     llm.set_meter(DailyBudgetMeter(engine, budget_from_env()))  # records spend; caps when configured
     try:
         result = run_matching(engine, profile, preferences, limit=args.limit, rematch=args.rematch,
-                              max_posting_age_days=settings.filters.max_posting_age_days)
+                              max_posting_age_days=settings.filters.max_posting_age_days,
+                              discovery_days=settings.filters.max_discovery_age_days)
     except llm.BudgetExceeded as exc:
         print(f"{exc}; remaining jobs stay queued for tomorrow", file=sys.stderr)
         return 0
+    except llm.CredentialsRejected as exc:
+        print(f"the AI provider rejected the credentials ({exc.reason}); no job was marked failed",
+              file=sys.stderr)
+        return 2
     print(f"assessed {result.assessed}, reused {result.cached} cached, failed {result.failed}")
     if result.aborted:
         print("stopped early after repeated failures (see the errors above)", file=sys.stderr)
@@ -315,13 +321,16 @@ def prepare_delivery(engine, chat_id, profile_settings) -> dict:
         if profile is not None:
             from jobradar.matcher import invalidate_stale_matches
             invalidate_stale_matches(conn, profile, profile_settings.preferences)
-        queued = enqueue(conn, settings, max_posting_age_days=max_age)
+        queued = enqueue(conn, settings, max_posting_age_days=max_age,
+                         discovery_days=profile_settings.filters.max_discovery_age_days)
         if settings.delivery == "queue":
             request_queue(conn, chat_id, min_score=settings.digest_min_score, publish=True,
-                          max_posting_age_days=max_age)
+                          max_posting_age_days=max_age,
+                          discovery_days=profile_settings.filters.max_discovery_age_days)
         else:
             request_queue(conn, chat_id, create=False, min_score=settings.digest_min_score, publish=False,
-                          max_posting_age_days=max_age)
+                          max_posting_age_days=max_age,
+                          discovery_days=profile_settings.filters.max_discovery_age_days)
     return queued
 
 
@@ -331,6 +340,81 @@ def deliver_queue_mode(engine, tg, chat_id, profile_settings) -> int:
     queued = prepare_delivery(engine, chat_id, profile_settings)
     process_updates(engine, tg, chat_id)
     return queued["immediate"] + queued["digest"]
+
+
+def cmd_prune_content(args) -> int:
+    """Empty the stored text of jobs that can never qualify again (see prune.py)."""
+    from sqlalchemy import text as sql
+    from jobradar.prune import DETAIL_SOURCES, prune_content
+    from jobradar.sponsorship_review import UNKNOWN_REASON
+    engine = make_engine()
+    if not args.yes:
+        # A large table is estimated from a 1% block sample (no full scan).
+        with engine.connect() as conn:
+            total = conn.execute(sql("SELECT reltuples FROM pg_class WHERE relname = 'jobs'")).scalar() or 0
+            sample = "TABLESAMPLE SYSTEM (1)" if total > 200_000 else ""
+            row = conn.execute(sql(f"""
+                SELECT count(*) AS sampled,
+                  count(*) FILTER (WHERE ok) AS prunable,
+                  coalesce(sum(pg_column_size(raw) + pg_column_size(description)) FILTER (WHERE ok), 0) AS bytes
+                FROM (SELECT j.*, (raw_digest IS NULL AND status IN ('FILTERED', 'DUPLICATE')
+                        AND filter_reason IS DISTINCT FROM :held
+                        AND first_seen_at < now() - make_interval(days => :seen)
+                        AND (posted_at IS NULL OR posted_at < now() - make_interval(days => :posted))
+                        AND (closed_at IS NOT NULL OR source <> ALL(:detail))) AS ok
+                      FROM jobs j {sample}) s
+            """), {"held": UNKNOWN_REASON, "seen": args.min_age_days, "posted": args.posted_before_days,
+                   "detail": list(DETAIL_SOURCES)}).one()
+        if not row.sampled:
+            print("no jobs stored")
+            return 0
+        total = total if sample else row.sampled
+        share = row.prunable / row.sampled
+        print(f"estimate{' (1% sample)' if sample else ''}: {share:.0%} of ~{int(total):,} jobs prunable, "
+              f"~{row.bytes / row.sampled * total / 2**20:,.1f} MB of stored text and payload")
+        print("run again with --yes to prune")
+        return 0
+    if args.rewrite:
+        # One exclusive rewrite that also compacts the table: workers must be stopped.
+        from jobradar.prune import rewrite_prune
+        done = rewrite_prune(engine, min_age_days=args.min_age_days, posted_before_days=args.posted_before_days,
+                             statement_timeout_s=int(args.max_hours * 3600))
+        print(f"rewrite: jobs {done.before_bytes / 2**20:,.0f} MB -> {done.after_bytes / 2**20:,.0f} MB "
+              f"in {done.seconds / 60:,.1f} min, ~{done.pruned_estimate:,} rows pruned in total")
+        return 0
+    result = prune_content(engine, min_age_days=args.min_age_days, posted_before_days=args.posted_before_days,
+                           batch=args.batch, limit=args.limit, pause=args.pause, start_after=args.start_after)
+    print(f"pruned {result.pruned} jobs in {result.batches} batches (through id {result.last_id})")
+    return 0
+
+
+def cmd_sponsorship_review(args) -> int:
+    """The held-for-review queue: roles that neither offer nor refuse sponsorship."""
+    from jobradar import queue as work
+    from jobradar import sponsorship_review as review
+    engine = make_engine()
+    with engine.begin() as conn:
+        try:
+            for review_id in args.keep or []:
+                job_id = review.decide(conn, review_id, "kept")
+                if job_id is not None:
+                    work.enqueue(conn, "match", [job_id])
+                print(f"#{review_id} kept" + (f": job {job_id} queued for matching" if job_id else ""))
+            for review_id in args.dismiss or []:
+                review.decide(conn, review_id, "dismissed")
+                print(f"#{review_id} dismissed")
+        except LookupError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        rows = review.pending(conn, args.limit)
+        totals = review.counts(conn)
+    print(f"sponsorship review: {totals.get('pending', 0)} pending, {totals.get('kept', 0)} kept, "
+          f"{totals.get('dismissed', 0)} dismissed")
+    for r in rows:
+        posted = r.posted_at.strftime("%Y-%m-%d") if r.posted_at else "undated"
+        print(f"#{r.id:<6} {posted}  {r.company[:28]:<28} {r.title[:60]:<60} {(r.location or '-')[:30]}\n"
+              f"        {r.url}")
+    return 0
 
 
 def cmd_notify(args) -> int:
@@ -364,7 +448,9 @@ def cmd_notify(args) -> int:
             print(f"queue update saved: {queued['immediate'] + queued['digest']} new job(s)")
             return 0
         policy = dict(max_posting_age_days=max_age,
-                      require_explicit_sponsorship=profile_settings.filters.require_explicit_sponsorship)
+                      discovery_days=profile_settings.filters.max_discovery_age_days,
+                      require_explicit_sponsorship=profile_settings.filters.require_explicit_sponsorship,
+                      needs_sponsorship=profile_settings.preferences.needs_visa_sponsorship is True)
         sent = send_immediate(engine, tg, chat_id, **policy)
         digest = send_digest(engine, tg, chat_id, **policy) if args.digest else None
 
@@ -411,10 +497,20 @@ def cmd_telegram_setup(args) -> int:
 
 
 def cmd_telegram_listen(args) -> int:
+    from jobradar.runtime import atomic_json
     if (env := _telegram_env()) is None:
         return 2
     token, chat_id = env
-    engine = make_engine()
+    engine = make_engine(connect_args={"options": "-c statement_timeout=60000 -c lock_timeout=5000"})
+    control = os.environ.get("JOBRADAR_CONTROL_DIR")
+    last_status = 0.0
+
+    def listener_status(error=None):
+        nonlocal last_status
+        if control and time.monotonic() - last_status >= 5:
+            atomic_json(Path(control) / "status/listener.json",
+                        {"checked_at": time.time(), "state": "running", "error": error})
+            last_status = time.monotonic()
     try:
         settings = load_settings(args.profile)
     except SettingsError as exc:
@@ -430,16 +526,20 @@ def cmd_telegram_listen(args) -> int:
                     if not policy_ready:
                         with engine.begin() as conn:
                             request_queue(conn, chat_id, max_posting_age_days=settings.filters.max_posting_age_days,
+                                          discovery_days=settings.filters.max_discovery_age_days,
                                           min_score=settings.notifications.digest_min_score)
                         policy_ready = True
                     if pressed := process_updates(engine, tg, chat_id, timeout=5):
                         print(f"applied {pressed} button press(es)")
                     else:
                         time.sleep(1)  # another listener may own the update-consumer lock
+                    listener_status()
                 except TelegramError as exc:
+                    listener_status("Telegram unavailable")
                     logging.getLogger(__name__).warning("telegram: %s; retrying in 1s", exc)
                     time.sleep(1)
                 except OperationalError:
+                    listener_status("Database unavailable")
                     # A sleeping database or dropped connection must not kill
                     # live buttons. Do not log URLs, SQL parameters, or secrets.
                     logging.getLogger(__name__).warning("database unavailable; retrying in 5s")
@@ -585,7 +685,7 @@ def cmd_worker(args) -> int:
 
     from jobradar.cycle import cycle_lock
     from jobradar.health import record_progress
-    from jobradar.worker import ALL_ROLES, Worker, WorkerConfig
+    from jobradar.worker import ALL_ROLES, Worker, WorkerConfig, WorkerFailed
 
     roles = frozenset(r.strip() for r in args.roles.split(",") if r.strip())
     if not roles <= ALL_ROLES:
@@ -602,18 +702,23 @@ def cmd_worker(args) -> int:
         if env is None:
             return 2
         telegram = (Telegram(env[0], make_client()), env[1])
-    from jobradar.ai_budget import budget_from_env
+    from jobradar.ai_budget import budget_from_env, pacing_from_env
     budget = args.ai_daily_budget_usd if args.ai_daily_budget_usd is not None else budget_from_env()
     config = WorkerConfig(roles=roles, collect_concurrency=args.collect_concurrency,
                           base_interval=args.base_interval_minutes * 60,
                           byte_budget=args.byte_budget_mb * 1024 * 1024,
-                          ai_daily_budget_usd=budget)
+                          ai_daily_budget_usd=budget, ai_budget_paced=pacing_from_env(),
+                          control_dir=os.environ.get("JOBRADAR_CONTROL_DIR"),
+                          cleanup_enabled=os.environ.get("JOBRADAR_ONLINE_CLEANUP") == "1")
     pool = config.collect_concurrency + 4
-    engine = make_engine(pool_size=pool, max_overflow=2, pool_timeout=60)
+    engine = make_engine(pool_size=pool, max_overflow=2, pool_timeout=30,
+                         connect_args={"options": "-c statement_timeout=300000 -c lock_timeout=10000 "
+                                      "-c idle_in_transaction_session_timeout=60000"})
 
     def discover():
         main(["--profile", args.profile, "companies", "discover"])
 
+    worker, exit_code = None, 0
     try:
         # Mutual exclusion with the legacy cycle: hold its lock for our lifetime.
         with cycle_lock(engine) as acquired:
@@ -623,14 +728,23 @@ def cmd_worker(args) -> int:
             worker = Worker(engine, config, settings_loader=lambda: load_settings(args.profile),
                             telegram=telegram, profile_path=args.profile,
                             discover=discover if args.discover else None,
-                            heartbeat=record_progress)
+                            heartbeat=lambda: record_progress(worker.runtime_status()))
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: worker.stop.set())
             worker.run(duration=args.duration)
+    except WorkerFailed as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        exit_code = 1
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
     finally:
+        if worker is not None and worker.background_stuck:
+            # Python cannot cancel a blocked thread. Drop its DB sessions with
+            # the process; never leave it alive after releasing the cycle lock.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
         engine.dispose()
     import threading
     if any(t.is_alive() and not t.daemon for t in threading.enumerate() if t is not threading.main_thread()):
@@ -639,8 +753,8 @@ def cmd_worker(args) -> int:
         # open transaction rolls back when the connection drops.
         logging.shutdown()
         sys.stdout.flush()
-        os._exit(0)
-    return 0
+        os._exit(exit_code)
+    return exit_code
 
 
 def cmd_metrics(args) -> int:
@@ -653,6 +767,11 @@ def cmd_metrics(args) -> int:
 def cmd_requeue(args) -> int:
     """Explicitly re-run a stage for some jobs, or make boards due now."""
     from jobradar import queue
+    if args.dead:
+        return requeue_dead_matches(args)
+    if args.dry_run:
+        print("--dry-run is only supported with --dead", file=sys.stderr)
+        return 2
     with make_engine().begin() as conn:
         if args.stage == "boards":
             n = queue.requeue_boards(conn, args.targets or None)
@@ -668,6 +787,37 @@ def cmd_requeue(args) -> int:
                 jobs.c.status.in_(["DISCOVERED", "REPOSTED"]), jobs.c.filtered_at.is_not(None))).scalars().all()
         n = queue.enqueue(conn, args.stage, ids, priority=50)
     print(f"{n} {args.stage} task(s) queued")
+    return 0
+
+
+def requeue_dead_matches(args) -> int:
+    """Revive dead match tasks whose jobs could still be scored and alerted:
+    open, past the filters, not reviewed, and inside the freshness window.
+    Older ones stay dead; matching would skip them anyway."""
+    from jobradar import queue
+    from jobradar.db import work_queue
+    from jobradar.recency import recent_jobs
+    if args.stage != "match" or args.targets:
+        print("--dead applies to the match stage only, without job ids", file=sys.stderr)
+        return 2
+    try:
+        filters = load_settings(args.profile).filters
+    except SettingsError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    dead = (work_queue.c.kind == "match") & (work_queue.c.state == "dead")
+    with make_engine().begin() as conn:
+        total = conn.execute(select(func.count()).select_from(work_queue).where(dead)).scalar_one()
+        ids = conn.execute(select(work_queue.c.job_id).join(jobs, jobs.c.id == work_queue.c.job_id).where(
+            dead, jobs.c.status.in_(["DISCOVERED", "REPOSTED"]), jobs.c.filtered_at.is_not(None),
+            jobs.c.closed_at.is_(None), not_skipped(),
+            recent_jobs(filters.max_posting_age_days, discovery_days=filters.max_discovery_age_days),
+        )).scalars().all()
+        if not args.dry_run:
+            queue.enqueue(conn, "match", ids, priority=50)
+    verb = "would requeue" if args.dry_run else "requeued"
+    print(f"{verb} {len(ids)} of {total} dead match task(s); the rest are too old, closed, "
+          f"reviewed or already scored")
     return 0
 
 
@@ -725,8 +875,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ai-daily-budget-usd", type=float,
                    help="pause matching (jobs stay queued) once today's UTC spend reaches this; "
                         "default: $JOBRADAR_AI_DAILY_BUDGET_USD, else uncapped")
-    p.add_argument("--base-interval-minutes", type=positive_int, default=30,
-                   help="healthy board revisit interval, multiplied by its priority")
+    p.add_argument("--base-interval-minutes", type=positive_int, default=80,
+                   help="healthy board revisit interval, multiplied by its priority "
+                        "(80 x priority 3 = every 4 h, sized to the 1 GB VM)")
     p.add_argument("--byte-budget-mb", type=positive_int, default=64)
     p.add_argument("--discover", action="store_true", help="refresh the board directory hourly (daily-cached)")
     p.add_argument("--duration", type=float, help="stop after this many seconds (trials)")
@@ -738,6 +889,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("requeue", help="explicitly queue jobs for a stage, or make boards due now")
     p.add_argument("stage", choices=["filter", "match", "boards"])
     p.add_argument("targets", nargs="*", help="job ids (filter/match) or board/company names (boards)")
+    p.add_argument("--dead", action="store_true",
+                   help="match only: revive dead tasks whose jobs are still fresh and eligible")
+    p.add_argument("--dry-run", action="store_true", help="with --dead: count, change nothing")
     p.set_defaults(func=cmd_requeue)
 
     p = sub.add_parser("cycle", help="run one scheduled collection/filter cycle, then exit")
@@ -797,6 +951,30 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-score", type=float, default=70)
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(func=cmd_top)
+
+    p = sub.add_parser("sponsorship-review",
+                       help="roles held because the posting neither offers nor refuses visa sponsorship")
+    p.add_argument("--limit", type=positive_int, default=50)
+    p.add_argument("--keep", type=int, nargs="+", metavar="ID",
+                   help="keep: AI-score this role and alert on a good match")
+    p.add_argument("--dismiss", type=int, nargs="+", metavar="ID", help="dismiss (stays dismissed if reposted)")
+    p.set_defaults(func=cmd_sponsorship_review)
+
+    p = sub.add_parser("prune-content",
+                       help="empty the stored text of filtered jobs that can never qualify again")
+    p.add_argument("--yes", action="store_true", help="prune (without it: print a sampled estimate)")
+    p.add_argument("--min-age-days", type=positive_int, default=3, help="first seen at least this long ago")
+    p.add_argument("--posted-before-days", type=positive_int, default=14,
+                   help="undated, or published at least this long ago")
+    p.add_argument("--batch", type=positive_int, default=2000, help="rows per transaction")
+    p.add_argument("--limit", type=positive_int, help="stop after this many rows")
+    p.add_argument("--pause", type=float, default=0.0, help="seconds to sleep between batches")
+    p.add_argument("--start-after", type=int, default=0, help="resume after this job id")
+    p.add_argument("--rewrite", action="store_true",
+                   help="prune and compact in one exclusive table rewrite (stop the workers first)")
+    p.add_argument("--max-hours", type=float, default=5.0,
+                   help="--rewrite: cancel and roll back after this long")
+    p.set_defaults(func=cmd_prune_content)
 
     p = sub.add_parser("notify", help="send Telegram alerts for new matches and apply button presses")
     p.add_argument("--digest", action="store_true", help="also send the digest of lower-scoring matches")

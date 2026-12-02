@@ -8,7 +8,12 @@
 us_only = true            # reject jobs whose every location is outside the US ("Remote" passes)
 max_years_required = 2   # reject when a job's *minimum* required experience is above this
 max_posting_age_days = 3 # known publication date within the last 72 hours
-require_explicit_sponsorship = true # the specific posting must offer immigration support
+max_discovery_age_days = 14 # also: first seen by JobRadar in the last 72 h, published within 14 days,
+                            # and not from a newly added board's initial scan
+require_explicit_sponsorship = false # explicit refusal -> always rejected. false: postings silent about
+                                     # sponsorship are AI-scored; alerts say "Sponsorship: not mentioned".
+                                     # true: only explicit support is scored; silent postings wait in
+                                     # `jobradar sponsorship-review` (server only, nothing is sent)
 
 # Titles must contain at least one of these words/phrases. Uncomment to replace the default list:
 # title_must_include = ["engineer", "engineering", "developer", "software", "swe", "sde",
@@ -23,6 +28,9 @@ require_explicit_sponsorship = true # the specific posting must offer immigratio
 #     "qa", "quality assurance", "test engineer", "sdet", "sales engineer", "solutions engineer",
 #     "support engineer", "customer engineer", "field engineer", "mechanical", "electrical",
 #     "civil", "hardware", "manufacturing", "aerodynamics", "aerostructures", "recruiter",
+#     # added Oct 28 (see TITLE_EXCLUDE_ADDED_20261028 in src/jobradar/settings.py):
+#     "field service", "quality engineer", "process engineer", "controls engineer", "plant",
+#     "technician", "asic", "fpga", "rf", "construction", "structural", ... (47 phrases)
 # ]
 
 [preferences]
@@ -39,8 +47,8 @@ delivery = "alerts"             # send new Telegram messages for qualifying matc
 # Matches at or above immediate_min_score are sent to Telegram right away (`jobradar notify`).
 # Matches between digest_min_score and immediate_min_score wait for `jobradar notify --digest`.
 # Below digest_min_score they're only stored (see them with `jobradar top --min-score 0`).
-immediate_min_score = 80
-digest_min_score = 70
+immediate_min_score = 80       # Dec 1: 90 was reached once in 3 weeks; 80 about 2-11 times a day
+digest_min_score = 70          # 70-79 arrive in the daily digest
 
 # Job Applications tracker: column names and statuses verified in its browser view.
 # Credentials and tracker ID belong in .env; see docs/11-notion.md.

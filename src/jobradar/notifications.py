@@ -17,13 +17,14 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import case, func, literal, select, text, update
+from sqlalchemy import and_, case, func, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, Engine, Row
 
 from jobradar.applications import record
 from jobradar.db import app_state, feedback, job_matches, job_reviews, jobs, notifications
 from jobradar.filters import sponsorship_evidence, sponsorship_reason
+from jobradar.sponsorship_review import kept_fingerprints
 from jobradar.recency import publication_reason, recent_jobs
 from jobradar.review import not_skipped, remaining, set_choice
 from jobradar.queue_ui import parse_callback, read_state, request_queue, sync_queue
@@ -48,8 +49,12 @@ class SendResult:
 
 # --- 1. queue ------------------------------------------------------------------------
 
-def enqueue(conn: Connection, settings: NotificationSettings, *, max_posting_age_days=None) -> dict[str, int]:
-    """Queue every open matched job scoring at least the digest threshold. Idempotent."""
+def enqueue(conn: Connection, settings: NotificationSettings, *, max_posting_age_days=None,
+            discovery_days=None) -> dict[str, int]:
+    """Queue every open matched job scoring at least the digest threshold. Idempotent.
+
+    A repost of a role you were already alerted to, or acted on (applied,
+    ignored, ...), is not announced again under its new posting ID."""
     kind = case((jobs.c.match_score >= settings.immediate_min_score, "immediate"), else_="digest")
     # Reconcile pending rows with current scores; a cancelled, never-attempted
     # alert can become eligible after a corrected assessment. Sent/uncertain
@@ -66,7 +71,8 @@ def enqueue(conn: Connection, settings: NotificationSettings, *, max_posting_age
                      select(jobs.c.id, literal(CHANNEL), kind)
                      .where(jobs.c.status == "MATCHED", jobs.c.closed_at.is_(None),
                             jobs.c.match_score >= settings.digest_min_score, not_skipped(),
-                            recent_jobs(max_posting_age_days)))
+                            recent_jobs(max_posting_age_days, discovery_days=discovery_days),
+                            ~_already_announced_original()))
         .on_conflict_do_update(constraint="uq_notifications_job_channel",
             set_={"status": "pending", "kind": case(
                 (select(jobs.c.match_score).where(jobs.c.id == notifications.c.job_id).scalar_subquery()
@@ -79,11 +85,24 @@ def enqueue(conn: Connection, settings: NotificationSettings, *, max_posting_age
 
 # --- 2. send -------------------------------------------------------------------------
 
+def _already_announced_original():
+    """The job reposts (or duplicates) a role that was already sent or acted on."""
+    original = jobs.alias("original")
+    sent = select(notifications.c.id).where(notifications.c.job_id == jobs.c.duplicate_of_id,
+                                            notifications.c.status.in_(["sent", "sending"])).exists()
+    decided = select(job_reviews.c.job_id).where(
+        job_reviews.c.job_id == jobs.c.duplicate_of_id,
+        job_reviews.c.choice.in_(["IGNORED", "SPONSORSHIP", "APPLIED", "QUEUED"])).exists()
+    acted = select(original.c.id).where(original.c.id == jobs.c.duplicate_of_id,
+        original.c.status.in_(["NOTIFIED", "APPLIED", "REJECTED"])).exists()
+    return and_(jobs.c.duplicate_of_id.is_not(None), or_(sent, decided, acted))
+
+
 def _job(conn: Connection, job_id: int) -> Row:
     return conn.execute(
         select(jobs.c.id, jobs.c.company, jobs.c.title, jobs.c.location, jobs.c.url,
                jobs.c.first_seen_at, jobs.c.posted_at, jobs.c.closed_at, jobs.c.status, jobs.c.match_score,
-               jobs.c.description,
+               jobs.c.description, jobs.c.fingerprint, jobs.c.discovered_in_backfill,
                job_matches.c.assessment, job_reviews.c.choice)
         .outerjoin(job_matches, jobs.c.match_id == job_matches.c.id)
         .outerjoin(job_reviews, jobs.c.id == job_reviews.c.job_id)
@@ -108,7 +127,8 @@ def _mark_failed(conn: Connection, ids: list[int], error: TelegramError) -> None
 
 
 def send_immediate(engine: Engine, tg: Telegram, chat_id: str, now: datetime | None = None, *,
-                   max_posting_age_days=None, require_explicit_sponsorship=False) -> SendResult:
+                   max_posting_age_days=None, require_explicit_sponsorship=False,
+                   discovery_days=None, needs_sponsorship=False) -> SendResult:
     result, failures_in_a_row = SendResult(), 0
     with engine.connect() as conn:
         ids = conn.execute(select(notifications.c.id).where(
@@ -126,13 +146,14 @@ def send_immediate(engine: Engine, tg: Telegram, chat_id: str, now: datetime | N
             if claimed is None:
                 continue  # another process took it
             job = _job(conn, claimed)
-            if not _eligible(job, max_posting_age_days, require_explicit_sponsorship):
+            if not _eligible(job, max_posting_age_days, require_explicit_sponsorship, _kept(conn, job), discovery_days):
                 conn.execute(update(notifications).where(notifications.c.id == notification_id)
                              .values(status="cancelled", attempts=notifications.c.attempts - 1))
                 result.cancelled += 1
                 continue
         try:
-            message_id = tg.send_message(chat_id, job_message(job, now), job_buttons(job))
+            message_id = tg.send_message(chat_id, job_message(job, now, needs_sponsorship=needs_sponsorship),
+                                         job_buttons(job))
         except TelegramError as exc:
             with engine.begin() as conn:
                 _mark_failed(conn, [notification_id], exc)
@@ -154,7 +175,8 @@ def send_immediate(engine: Engine, tg: Telegram, chat_id: str, now: datetime | N
 
 
 def send_digest(engine: Engine, tg: Telegram, chat_id: str, *, max_posting_age_days=None,
-                require_explicit_sponsorship=False) -> SendResult:
+                require_explicit_sponsorship=False, discovery_days=None,
+                needs_sponsorship=False) -> SendResult:
     """Send every pending digest notification, grouped into as few messages as possible."""
     result = SendResult()
     with engine.begin() as conn:
@@ -168,7 +190,7 @@ def send_digest(engine: Engine, tg: Telegram, chat_id: str, *, max_posting_age_d
         items = []
         for row in claimed:
             job = _job(conn, row.job_id)
-            if not _eligible(job, max_posting_age_days, require_explicit_sponsorship):
+            if not _eligible(job, max_posting_age_days, require_explicit_sponsorship, _kept(conn, job), discovery_days):
                 conn.execute(update(notifications).where(notifications.c.id == row.id).values(
                     status="cancelled", attempts=notifications.c.attempts - 1))
                 result.cancelled += 1
@@ -176,7 +198,7 @@ def send_digest(engine: Engine, tg: Telegram, chat_id: str, *, max_posting_age_d
                 items.append((row.id, job))
     items.sort(key=lambda item: (-float(item[1].match_score), item[1].id))
 
-    for text, chunk in digest_messages(items):
+    for text, chunk in digest_messages(items, needs_sponsorship=needs_sponsorship):
         ids, job_ids = [i for i, _ in chunk], [j.id for _, j in chunk]
         try:
             message_id = tg.send_message(chat_id, text, digest_buttons([job for _, job in chunk]))
@@ -210,12 +232,23 @@ FEEDBACK_ACTIONS = {"applied": ("APPLIED", "✅ Marked as applied"),
 CONSUMER_LOCK = 741863201
 
 
-def _eligible(job: Row, max_posting_age_days=None, require_explicit_sponsorship=False) -> bool:
+def _eligible(job: Row, max_posting_age_days=None, require_explicit_sponsorship=False,
+              kept: bool = False, discovery_days=None) -> bool:
+    """kept: the user kept this role from the sponsorship review queue, which
+    stands in for explicit support (an explicit refusal still blocks it)."""
     return (job.closed_at is None and job.status == "MATCHED"
             and job.choice not in ("IGNORED", "SPONSORSHIP", "APPLIED")
-            and publication_reason(job.posted_at, max_posting_age_days) is None
+            and publication_reason(job.posted_at, max_posting_age_days,
+                                   first_seen_at=getattr(job, "first_seen_at", None),
+                                   backfill=getattr(job, "discovered_in_backfill", False),
+                                   discovery_days=discovery_days) is None
             and (not require_explicit_sponsorship or (
-                sponsorship_evidence(job.description) is not None and sponsorship_reason(job.description) is None)))
+                (kept or sponsorship_evidence(job.description) is not None)
+                and sponsorship_reason(job.description) is None)))
+
+
+def _kept(conn: Connection, job: Row) -> bool:
+    return bool(kept_fingerprints(conn, [getattr(job, "fingerprint", None)]))
 
 
 def process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int = 0) -> int:
@@ -235,6 +268,7 @@ def _process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int) -
                      .scalar_one_or_none() or 0)
     applied = 0
     edits: dict[int, int] = {}
+    decided: dict[int, str] = {}  # card message id -> saved choice: the card leaves the chat
     for upd in tg.get_updates(offset, timeout=timeout):
         started = time.monotonic()
         # Telegram may redeliver an old update. Never repeat its state change or summary.
@@ -256,6 +290,8 @@ def _process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int) -
                 action, selected_id, view, page = navigation
                 if action not in ("open", "list", "menu"):
                     outcome = _apply_feedback(conn, f"{'queue' if action == 'like' else action}:{selected_id}")
+                    if _recorded(outcome):
+                        selected_id = None   # done with this job: back to the list it came from
                 request_queue(conn, chat_id, view=view, page=page, job_id=selected_id, explicit=True)
             elif from_us and not show_queue:
                 outcome = _apply_feedback(conn, query.get("data", ""))
@@ -268,7 +304,11 @@ def _process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int) -
                     notifications.c.status == "sent")).first() is not None
                 finished = changed and was_sent and remaining(conn) == 0
             if show_queue or (finished and not navigation):
-                request_queue(conn, chat_id, view=command_view or "new", page=0, explicit=show_queue)
+                # A typed/menu command or "Show queue" gets its answer at the
+                # bottom of the chat; inline navigation keeps editing in place.
+                pressed_on = (query.get("message") or {}).get("message_id") if query else None
+                request_queue(conn, chat_id, view=command_view or "new", page=0, explicit=show_queue,
+                              relocate=show_queue, from_message_id=pressed_on)
             elif outcome is not None and not navigation:
                 request_queue(conn, chat_id, create=False)
             offset = upd["update_id"] + 1
@@ -292,9 +332,16 @@ def _process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int) -
                 state = read_state(conn, chat_id)
             if not state or state.get("message_id") != query["message"]["message_id"]:
                 edits[query["message"]["message_id"]] = job_id
+                if _recorded(outcome):
+                    decided[query["message"]["message_id"]] = label
     # Save and acknowledge every click before cosmetic requests. Coalesce rapid
     # clicks on the same card/digest into one edit reflecting its final state.
     for message_id, job_id in edits.items():
+        with engine.connect() as conn:
+            digest = _is_digest(conn, message_id)
+        if message_id in decided and not digest:   # a digest lists other jobs: it stays
+            _remove_card(engine, tg, chat_id, message_id, job_id, decided[message_id])
+            continue
         try:
             with engine.connect() as conn:
                 buttons = _message_buttons(conn, message_id, job_id)
@@ -303,6 +350,42 @@ def _process_updates(engine: Engine, tg: Telegram, chat_id: str, timeout: int) -
             log.info("could not update the message buttons: %s", exc)
     sync_queue(engine, tg, chat_id)
     return applied
+
+
+_RECORDED = {label for _, label in FEEDBACK_ACTIONS.values()}
+
+
+def _recorded(outcome) -> bool:
+    """The press saved its choice (not e.g. "This role is closed...")."""
+    return outcome is not None and outcome[0] in _RECORDED
+
+
+def _is_digest(conn: Connection, message_id: int) -> bool:
+    return conn.execute(select(notifications.c.id).where(
+        notifications.c.channel == CHANNEL, notifications.c.message_id == message_id,
+        notifications.c.kind == "digest").limit(1)).first() is not None
+
+
+def _remove_card(engine: Engine, tg: Telegram, chat_id: str, message_id: int, job_id: int, label: str) -> None:
+    """The choice is saved (the toast already confirmed it): take the alert out
+    of the chat. Telegram lets bots delete messages for 48 hours; an older card
+    collapses to one line without buttons. The job stays in its list
+    (Liked / Applied / Skipped) in the queue menu."""
+    try:
+        tg.delete_message(chat_id, message_id)
+    except TelegramError as exc:
+        if "not found" not in str(exc):          # already gone otherwise
+            try:
+                with engine.connect() as conn:
+                    job = _job(conn, job_id)
+                tg.edit_message(chat_id, message_id, f"{html.escape(label)} · {html.escape(job.company)} — "
+                                f"{html.escape(_clip(job.title, 120))}", [])
+            except TelegramError as again:
+                log.info("could not remove the decided card: %s / %s", exc, again)
+                return
+    with engine.begin() as conn:   # nothing left to refresh on this card
+        conn.execute(update(notifications).where(notifications.c.channel == CHANNEL,
+                     notifications.c.message_id == message_id).values(message_id=None))
 
 
 def _apply_feedback(conn: Connection, data: str) -> tuple[str, str, int, bool] | None:
@@ -360,6 +443,8 @@ def refresh_buttons(engine: Engine, tg: Telegram, chat_id: str) -> int:
             tg.edit_buttons(chat_id, message_id, buttons)
             refreshed += 1
         except TelegramError as exc:
+            if "message to edit not found" in str(exc):
+                continue                      # the card was removed from the chat
             if "message is not modified" not in str(exc):
                 raise
     return refreshed
@@ -382,7 +467,12 @@ def _clip(text: str, limit: int = 200) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def job_message(job: Row, now: datetime | None = None) -> str:
+UNSTATED_SPONSORSHIP = "🛂 Sponsorship: not mentioned in the posting"
+
+
+def job_message(job: Row, now: datetime | None = None, *, needs_sponsorship: bool = False) -> str:
+    """needs_sponsorship: say so when the posting neither offers nor refuses it
+    (refusals never get here; they are rejected by the filters)."""
     e = html.escape
     a = job.assessment or {}
     lines = [
@@ -394,6 +484,8 @@ def job_message(job: Row, now: datetime | None = None) -> str:
         lines.append(f"Published: {job.posted_at:%Y-%m-%d %H:%M UTC}")
     if evidence := sponsorship_evidence(getattr(job, "description", "")):
         lines.append(f"🛂 Posting says: {e(_clip(evidence, 300))}")
+    elif needs_sponsorship:
+        lines.append(UNSTATED_SPONSORSHIP)
     for heading, items in (("Why", a.get("reasons")), ("Concerns", a.get("concerns"))):
         if items:
             lines += ["", f"<b>{heading}</b>", *(f"• {e(_clip(item))}" for item in items[:4])]
@@ -422,7 +514,8 @@ def digest_buttons(selected: list[Row]) -> Buttons:
         [{"text": "View all jobs", "callback_data": "show_queue"}]]
 
 
-def digest_messages(items: list[tuple[int, Row]]) -> list[tuple[str, list[tuple[int, Row]]]]:
+def digest_messages(items: list[tuple[int, Row]], *, needs_sponsorship: bool = False
+                    ) -> list[tuple[str, list[tuple[int, Row]]]]:
     """Split digest entries into messages that fit Telegram's size limit."""
     e = html.escape
     messages, lines, chunk = [], [], []
@@ -435,6 +528,8 @@ def digest_messages(items: list[tuple[int, Row]]) -> list[tuple[str, list[tuple[
             line += f"\n     Published: {job.posted_at:%Y-%m-%d %H:%M UTC}"
         if evidence := sponsorship_evidence(getattr(job, "description", "")):
             line += f"\n     🛂 {e(_clip(evidence, 180))}"
+        elif needs_sponsorship:
+            line += "\n     🛂 Sponsorship not mentioned"
         if chunk and (len(chunk) >= 10 or len("\n\n".join([header, *lines, line])) > MAX_MESSAGE_CHARS - 100):
             messages.append(("\n\n".join([header, *lines]), chunk))
             lines, chunk = [], []

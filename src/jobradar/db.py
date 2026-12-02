@@ -68,7 +68,14 @@ jobs = Table(
     Column("applied_at", TS),
     Column("filtered_at", TS),     # set once hard filters have looked at the job
     Column("filter_reason", Text),  # why it was rejected (status FILTERED)
+    # Found by its board's first scan (the backlog, not a new listing): only the
+    # employer's publication date can make it fresh. See recency.py.
+    Column("discovered_in_backfill", Boolean, nullable=False, server_default=text("false")),
     Column("raw", JSONB, nullable=False),
+    # Set only on pruned jobs (description and raw emptied, see prune.py): MD5 of
+    # the raw payload as ingestion compares it, so an unchanged posting stays
+    # unchanged. NULL means the row has its full content.
+    Column("raw_digest", Text),
     # Level-1 dedup + idempotency: the database, not application code,
     # guarantees one row per source posting even under retries/races.
     UniqueConstraint("source", "source_job_id", name="uq_jobs_source_job"),
@@ -269,6 +276,9 @@ board_state = Table(
     # Digest of the last fully ingested snapshot (unchanged polls skip ingestion).
     Column("snapshot_hash", Text),
     Column("snapshot_at", TS),
+    # Last time one of this board's postings passed the filters: such boards
+    # are revisited more often (worker.relevant_interval).
+    Column("relevant_at", TS),
     Index("ix_board_state_due", "next_due_at"),
 )
 
@@ -290,11 +300,39 @@ work_queue = Table(
     Column("lease_owner", Text),
     Column("lease_until", TS),
     Column("last_error", Text),
+    # match tasks: the job's publication date when queued; newest day first.
+    Column("rank_at", TS),
     UniqueConstraint("kind", "job_id", name="uq_work_queue_kind_job"),
     CheckConstraint("kind IN ('filter','match')", name="ck_work_queue_kind"),
     CheckConstraint("state IN ('ready','leased','dead')", name="ck_work_queue_state"),
     Index("ix_work_queue_claim", "kind", "priority", "available_at", "id",
           postgresql_where=text("state <> 'dead'")),
+)
+
+# Fresh jobs that pass every hard filter but neither offer nor refuse visa
+# sponsorship. Held for the user to review: never AI-scored, never alerted.
+# One row per fingerprint (company, title, location), so a repost of the same
+# role updates the existing entry and a dismissed role stays dismissed.
+sponsorship_reviews = Table(
+    "sponsorship_reviews",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("fingerprint", Text, nullable=False),
+    Column("job_id", BigInteger, ForeignKey("jobs.id", ondelete="SET NULL")),
+    Column("company", Text, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("location", Text),
+    Column("url", Text, nullable=False),
+    Column("posted_at", TS),
+    Column("first_seen_at", TS, nullable=False, server_default=func.now()),
+    Column("last_seen_at", TS, nullable=False, server_default=func.now()),
+    Column("state", Text, nullable=False, server_default="pending"),
+    Column("resolution", Text),
+    Column("decided_at", TS),
+    UniqueConstraint("fingerprint", name="uq_sponsorship_reviews_fingerprint"),
+    CheckConstraint("state IN ('pending','kept','dismissed','resolved')", name="ck_sponsorship_reviews_state"),
+    Index("ix_sponsorship_reviews_job", "job_id"),
+    Index("ix_sponsorship_reviews_pending", "last_seen_at", postgresql_where=text("state = 'pending'")),
 )
 
 # Daily AI spend ledger (UTC days) behind the matching budget cap.
@@ -340,7 +378,8 @@ def make_engine(url: str | None = None, **pool_options) -> Engine:
     parsed = make_url(url)
     if parsed.drivername in {"postgres", "postgresql"}:
         parsed = parsed.set(drivername="postgresql+psycopg")
-    return create_engine(parsed, pool_pre_ping=True, connect_args={"connect_timeout": 30}, **pool_options)
+    connect_args = {"connect_timeout": 30, **pool_options.pop("connect_args", {})}
+    return create_engine(parsed, pool_pre_ping=True, connect_args=connect_args, **pool_options)
 
 
 def migrate(engine: Engine) -> None:
