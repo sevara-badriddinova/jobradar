@@ -7,7 +7,7 @@ ZONE=us-east1-b
 VM=jobradar-vm
 RUNTIME=jobradar-runtime@jobradar-510801.iam.gserviceaccount.com
 cat <<'EOF'
-One e2-micro VM in us-east1-b; Debian 12; 30 GB pd-standard; ephemeral IPv4.
+One e2-micro VM in us-east1-b; Debian 12; 30 GB pd-balanced (Dec 2, 2026: pd-standard backups outran their limit); ephemeral IPv4.
 Private custom VPC/subnet. Inbound SSH only through Google IAP, no database ports.
 Reuse jobradar-runtime and its existing secret/health-bucket permissions.
 Grant that identity read-only access to this project's jobradar image repository.
@@ -36,7 +36,7 @@ if ! "${GC[@]}" compute firewall-rules describe jobradar-iap-ssh >/dev/null 2>&1
     --target-tags=jobradar-vm
 fi
 "${GC[@]}" compute instances create "$VM" --zone="$ZONE" --machine-type=e2-micro \
-  --image-family=debian-12 --image-project=debian-cloud --boot-disk-type=pd-standard \
+  --image-family=debian-12 --image-project=debian-cloud --boot-disk-type=pd-balanced \
   --boot-disk-size=30GB --no-boot-disk-auto-delete --deletion-protection \
   --network=jobradar-vpc --subnet=jobradar-subnet --tags=jobradar-vm \
   --service-account="$RUNTIME" --scopes=cloud-platform \
