@@ -44,6 +44,11 @@ cat > /etc/systemd/system/jobradar-backup.service.d/10-workers.conf <<'UNIT'
 # Clear the old stop/resume hooks. The backup now drains only heavy work.
 ExecStartPre=
 ExecStopPost=
+UNIT
+# Named to sort after every other drop-in (the VM has a hand-made
+# repair-20261019.conf with TimeoutStartSec=9000): the last one read wins.
+cat > /etc/systemd/system/jobradar-backup.service.d/zz-timeout.conf <<'UNIT'
+[Service]
 # Drain (10 min) + dump (4 h) + archive check (30 min) + upload.
 TimeoutStartSec=18000
 UNIT
