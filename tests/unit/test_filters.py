@@ -209,6 +209,9 @@ class TestSponsorship:
         "You must be a citizen of the United States.",
         "Ability to obtain and maintain a security clearance.",
         "Requires an active Secret clearance.",
+        "To conform to U.S. Government export regulations, applicant must be a (i) U.S. citizen or national, "
+        "(ii) U.S. lawful, permanent resident",
+        "Candidates must be able to obtain and maintain a Public Trust clearance",
     ])
     def test_explicit_refusals_are_caught(self, text):
         assert sponsorship_reason(text) is not None
