@@ -103,6 +103,14 @@ _NO_SPONSORSHIP = re.compile("|".join([
     r"\b(?:u\.?\s?s\.?|united states)\s+citizen(?:ship)?\s+(?:is\s+|are\s+)?(?:required|only|mandatory)",
     r"\bmust\s+be\s+(?:a\s+)?(?:u\.?\s?s\.?|united states)\s+(?:citizen|person)",
     r"\b(?:u\.?\s?s\.?|united states)\s+citizens\s+only",
+    r"(?<!not )(?<!n't )\b(?:requires?|requiring|must\s+(?:hold|have|possess)|proof\s+of)\s+"
+    r"(?:current\s+|active\s+)?(?:u\.?\s?s\.?|united states)\s+citizenship",
+    r"\b(?:open|available|limited|restricted)\s+(?:only\s+)?to\s+(?:u\.?\s?s\.?|united states)\s+citizens",
+    r"\bmust\s+be\s+(?:a\s+)?citizens?\s+of\s+the\s+united\s+states",
+    r"\b(?:ability|able|eligible|eligibility)\s+(?:to\s+)?(?:obtain|get|hold)\s+(?:and\s+maintain\s+)?"
+    r"(?:an?\s+)?(?:active\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?(?:security|secret|top secret|ts/sci)\s+clearance",
+    r"(?<!not )(?<!n't )\brequires?\s+(?:an?\s+)?(?:active\s+|current\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?"
+    r"(?:security|secret|top secret|ts/sci)\s+clearance",
     r"\b(?:security|secret|top secret|ts/sci|ts)\s+clearance\s+(?:is\s+)?(?:required|needed|mandatory)",
     r"\b(?:must|required to|need to|will need to)\s+(?:have|hold|possess|obtain|be able to obtain|maintain)\s+"
     r"(?:an?\s+)?(?:active\s+|current\s+)?(?:u\.?s\.?\s+)?(?:government\s+)?(?:security|secret|top secret|ts/sci)\s+clearance",

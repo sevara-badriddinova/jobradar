@@ -203,6 +203,12 @@ class TestSponsorship:
         "Active TS/SCI clearance required.",
         "Must have an active Secret clearance",
         "This position requires access to ITAR-controlled data; applicants must be U.S. persons.",
+        "This position requires U.S. citizenship.",
+        "Candidates must hold US citizenship.",
+        "This role is only open to U.S. citizens.",
+        "You must be a citizen of the United States.",
+        "Ability to obtain and maintain a security clearance.",
+        "Requires an active Secret clearance.",
     ])
     def test_explicit_refusals_are_caught(self, text):
         assert sponsorship_reason(text) is not None
@@ -210,6 +216,8 @@ class TestSponsorship:
     @pytest.mark.parametrize("text", [
         "We provide equal employment opportunity without regard to race, religion, national origin, citizenship status.",
         "We do not discriminate on the basis of citizenship.",
+        "This role does not require U.S. citizenship.",
+        "We don't require a security clearance.",
         "Visa sponsorship is available for this role.",
         "We sponsor H-1B visas and support transfers.",
         "We offer H-1B sponsorship and green card support.",
