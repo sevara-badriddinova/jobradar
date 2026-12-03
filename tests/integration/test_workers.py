@@ -534,3 +534,17 @@ def test_identical_listing_from_a_real_collector_skips_normalization_and_succeed
     assert second.fetched == 2 and second.snapshot_hash is None and Board.normalized == 2
     with engine.connect() as conn:   # unchanged success writes no history row
         assert conn.execute(select(func.count()).select_from(collector_runs)).scalar_one() == 1
+
+
+def test_notion_sync_runs_on_its_interval_and_a_failure_does_not_stop_maintenance(engine, boards):
+    calls = []
+
+    def sync():
+        calls.append(1)
+        raise RuntimeError("Notion unavailable")
+
+    worker = Worker(engine, WorkerConfig(), settings_loader=lambda: SETTINGS,
+                    collector_factory=boards, notion_sync=sync)
+    assert "metrics" in worker.maintain_once()   # later steps still ran after the failure
+    worker.maintain_once()                       # within notion_interval: not called again
+    assert calls == [1]

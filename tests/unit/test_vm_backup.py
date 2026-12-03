@@ -203,6 +203,8 @@ def test_configure_writes_the_budget_and_reads_the_pinned_key_version(tmp_path, 
     asked = {}
     def fetch(name, access, version="1"):
         asked[name] = version
+        if "notion" in name:
+            raise backup.HTTPError(name, 404, "not found", None, None)
         return f"{name}-value"
     monkeypatch.setattr(backup, "secret", fetch)
     monkeypatch.setattr(backup.subprocess, "run", lambda *a, **k: None)
@@ -210,5 +212,19 @@ def test_configure_writes_the_budget_and_reads_the_pinned_key_version(tmp_path, 
     env = (tmp_path / "runtime.env").read_text()
     assert "JOBRADAR_AI_DAILY_BUDGET_USD='1'\n" in env
     assert "ANTHROPIC_API_KEY='jobradar-anthropic-key-value'\n" in env
+    assert "NOTION" not in env   # optional secrets absent: the stack still starts
     assert asked == {"jobradar-anthropic-key": "3", "jobradar-telegram-token": "1",
-                     "jobradar-telegram-chat-id": "1"}
+                     "jobradar-telegram-chat-id": "1", "jobradar-notion-token": "1",
+                     "jobradar-notion-data-source-id": "1"}
+
+
+def test_configure_adds_notion_settings_when_both_secrets_exist(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "ROOT", tmp_path)
+    monkeypatch.setattr(backup, "DATA", tmp_path)
+    monkeypatch.setattr(backup, "token", lambda: "test-access")
+    monkeypatch.setattr(backup, "secret", lambda name, access, version="1": f"{name}-value" + ("\n" if "notion" in name else ""))
+    monkeypatch.setattr(backup.subprocess, "run", lambda *a, **k: None)
+    backup.configure()
+    env = (tmp_path / "runtime.env").read_text()
+    assert "NOTION_TOKEN='jobradar-notion-token-value'\n" in env
+    assert "NOTION_DATA_SOURCE_ID='jobradar-notion-data-source-id-value'\n" in env

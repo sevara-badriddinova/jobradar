@@ -718,6 +718,16 @@ def cmd_worker(args) -> int:
     def discover():
         main(["--profile", args.profile, "companies", "discover"])
 
+    token = os.environ.get("NOTION_TOKEN", "")
+    source_id = os.environ.get("NOTION_DATA_SOURCE_ID", "")
+    database_id = os.environ.get("NOTION_DATABASE_ID", "")
+
+    def notion_sync():
+        with make_client() as client:
+            r = sync_notion(engine, Notion(token, client), load_settings(args.profile).notion,
+                            data_source_id=source_id, database_id=database_id)
+        logging.getLogger(__name__).info("notion: read %d, changed %d, skipped %d", r.read, r.changed, r.skipped)
+
     worker, exit_code = None, 0
     try:
         # Mutual exclusion with the legacy cycle: hold its lock for our lifetime.
@@ -728,7 +738,8 @@ def cmd_worker(args) -> int:
             worker = Worker(engine, config, settings_loader=lambda: load_settings(args.profile),
                             telegram=telegram, profile_path=args.profile,
                             discover=discover if args.discover else None,
-                            heartbeat=lambda: record_progress(worker.runtime_status()))
+                            heartbeat=lambda: record_progress(worker.runtime_status()),
+                            notion_sync=notion_sync if token and (source_id or database_id) else None)
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: worker.stop.set())
             worker.run(duration=args.duration)

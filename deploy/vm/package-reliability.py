@@ -18,7 +18,7 @@ import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PRODUCTION_SOURCE = "732be12"   # Dec 2, 2026: citizenship filter release (worker@sha256:cd8d1052…), running on jobradar-vm
+PRODUCTION_SOURCE = "c37db47"   # Dec 2, 2026: backup-limits release (worker@sha256:bdbda4d7…), running on jobradar-vm
 LIVE_BASELINE = ROOT / "deploy/vm/live-baseline"
 BASELINE_FILES = ("compose.yaml", "compose.workers.yaml", "cloud_io.py", "compact-jobs.sh")
 

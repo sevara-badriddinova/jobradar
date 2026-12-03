@@ -188,6 +188,20 @@ def configure():
         if any(c in value for c in "\r\n'$"):
             raise ValueError("Unexpected character in secret; refusing ambiguous env file")
         env[key] = value
+    # Optional: with both, the worker imports the Notion applications tracker.
+    # Missing or unreadable must not stop the stack from starting.
+    for key, name in {"NOTION_TOKEN": "jobradar-notion-token",
+                      "NOTION_DATA_SOURCE_ID": "jobradar-notion-data-source-id"}.items():
+        try:
+            value = secret(name, access_token).strip()
+        except HTTPError as exc:
+            if exc.code not in (403, 404):
+                raise
+            print(f"{name} not available ({exc.code}); Notion sync stays off.")
+            continue
+        if any(c in value for c in "\r\n'$"):
+            raise ValueError("Unexpected character in secret; refusing ambiguous env file")
+        env[key] = value
     secure_write(ROOT / "runtime.env", "".join(f"{k}='{v}'\n" for k, v in env.items()))
     subprocess.run(["docker", "login", "-u", "oauth2accesstoken", "--password-stdin",
                     "us-east1-docker.pkg.dev"], input=access_token.encode(),

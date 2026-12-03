@@ -207,11 +207,11 @@ def backup():
                 # alone would leave pg_dump and its snapshot alive on the server.
                 try:
                     subprocess.run(["docker", "compose", "exec", "-T", "postgres",
-                                    "timeout", "--kill-after=10s", "5400s", "env",
+                                    "timeout", "--kill-after=10s", "14400s", "env",
                                     "PGAPPNAME=jobradar-online-backup",
-                                    "PGOPTIONS=-c statement_timeout=5400000", "pg_dump",
+                                    "PGOPTIONS=-c statement_timeout=14400000", "pg_dump",
                                     "-U", "jobradar", "-d", "jobradar", "-Fc", "-Z1",
-                                    "--lock-wait-timeout=30s"], cwd=ROOT, stdout=stream, check=True, timeout=5420)
+                                    "--lock-wait-timeout=30s"], cwd=ROOT, stdout=stream, check=True, timeout=14420)
                 except BaseException:
                     # Host cancellation also terminates only this backup's DB
                     # session. The in-container timeout is a second bound if

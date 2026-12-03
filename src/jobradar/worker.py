@@ -118,6 +118,7 @@ class WorkerConfig:
     idle_sleep: float = 5.0
     maintenance_interval: float = 30.0
     link_interval: float = 120.0
+    notion_interval: float = 1800.0        # applications tracker; no AI calls
     sweep_interval: float = 3600.0         # belt and braces: every new job already has a task;
                                            # delivery re-checks the 72 h window at send time
     seed_interval: float = 600.0
@@ -143,7 +144,8 @@ class Worker:
                  http_client=None,
                  profile_path: str = "profile.toml",
                  discover: Callable[[], object] | None = None,
-                 heartbeat: Callable[[], object] | None = None) -> None:
+                 heartbeat: Callable[[], object] | None = None,
+                 notion_sync: Callable[[], object] | None = None) -> None:
         self.engine, self.cfg = engine, config
         self._load_settings = settings_loader
         self.settings = settings_loader()
@@ -160,7 +162,7 @@ class Worker:
         self._auth_reason: str | None = None
         self._scoring_alert_checked = False    # an alert may be open from a previous process
         self.profile_path = profile_path
-        self.discover, self.heartbeat = discover, heartbeat
+        self.discover, self.heartbeat, self.notion_sync = discover, heartbeat, notion_sync
         self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self.stop = threading.Event()
         self.wake = {k: threading.Event() for k in ("filter", "match", "notify", "slot")}
@@ -789,6 +791,11 @@ class Worker:
                 self.discover()
             except Exception:
                 log.exception("board discovery failed")
+        if self.notion_sync and (force or self.due("notion", self.cfg.notion_interval)):
+            try:   # imports applications; the link pass below marks their jobs
+                self.notion_sync()
+            except Exception:
+                log.exception("notion sync failed")
         if force or self.due("link", self.cfg.link_interval):
             with self.engine.begin() as conn:   # own transaction: commits its progress cursor
                 link_applications(conn)
