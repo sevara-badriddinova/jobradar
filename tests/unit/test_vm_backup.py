@@ -215,7 +215,7 @@ def test_configure_writes_the_budget_and_reads_the_pinned_key_version(tmp_path, 
     assert "NOTION" not in env   # optional secrets absent: the stack still starts
     assert asked == {"jobradar-anthropic-key": "3", "jobradar-telegram-token": "1",
                      "jobradar-telegram-chat-id": "1", "jobradar-notion-token": "1",
-                     "jobradar-notion-data-source-id": "1"}
+                     "jobradar-notion-database-id": "1"}
 
 
 def test_configure_adds_notion_settings_when_both_secrets_exist(tmp_path, monkeypatch):
@@ -227,4 +227,4 @@ def test_configure_adds_notion_settings_when_both_secrets_exist(tmp_path, monkey
     backup.configure()
     env = (tmp_path / "runtime.env").read_text()
     assert "NOTION_TOKEN='jobradar-notion-token-value'\n" in env
-    assert "NOTION_DATA_SOURCE_ID='jobradar-notion-data-source-id-value'\n" in env
+    assert "NOTION_DATABASE_ID='jobradar-notion-database-id-value'\n" in env

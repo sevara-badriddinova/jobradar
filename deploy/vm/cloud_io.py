@@ -191,7 +191,7 @@ def configure():
     # Optional: with both, the worker imports the Notion applications tracker.
     # Missing or unreadable must not stop the stack from starting.
     for key, name in {"NOTION_TOKEN": "jobradar-notion-token",
-                      "NOTION_DATA_SOURCE_ID": "jobradar-notion-data-source-id"}.items():
+                      "NOTION_DATABASE_ID": "jobradar-notion-database-id"}.items():
         try:
             value = secret(name, access_token).strip()
         except HTTPError as exc:
